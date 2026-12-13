@@ -21,7 +21,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ProPaywall } from '@/components/ProPaywall';
-import { useCards } from '@/contexts/CardContext';
+import { FREE_CARD_LIMIT, countFreeCards, useCards } from '@/contexts/CardContext';
 import { useProfile } from '@/contexts/ProfileContext';
 import { usePro } from '@/contexts/ProContext';
 import { useColors } from '@/hooks/useColors';
@@ -29,7 +29,6 @@ import { pauseAppLock } from '@/lib/appLock';
 
 import type { CardType } from '@/types/card';
 
-const FREE_CARD_LIMIT = 5;
 
 const CARD_TYPES: { key: CardType; label: string; icon: string; lib: 'ionicons' | 'mci' }[] = [
   { key: 'id', label: 'ID Card', icon: 'card-account-details', lib: 'mci' },
@@ -414,7 +413,7 @@ export default function AddCardScreen() {
   const { addCard, cards } = useCards();
   const { profile } = useProfile();
   const { isPro } = usePro();
-  const userCards = cards.filter((c) => !c.isSample && !c.id.startsWith('sample-'));
+  const userCards = { length: countFreeCards(cards) };
   const atLimit = !isPro && userCards.length >= FREE_CARD_LIMIT;
   const [paywallVisible, setPaywallVisible] = useState(false);
   const { autoScan } = useLocalSearchParams<{ autoScan?: string }>();

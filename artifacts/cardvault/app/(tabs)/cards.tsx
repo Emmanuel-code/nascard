@@ -15,13 +15,12 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ProPaywall } from '@/components/ProPaywall';
-import { useCards } from '@/contexts/CardContext';
+import { FREE_CARD_LIMIT, countFreeCards, useCards } from '@/contexts/CardContext';
 import { usePro } from '@/contexts/ProContext';
 import { useColors } from '@/hooks/useColors';
 import type { Card, CardType } from '@/types/card';
 import { formatExpiry, getExpiryStatus } from '@/types/card';
 
-const FREE_CARD_LIMIT = 5;
 
 const FILTERS: { key: CardType | 'all'; label: string; icon: string }[] = [
   { key: 'all', label: 'All Passes', icon: 'wallet-outline' },
@@ -62,7 +61,7 @@ export default function CardsScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [paywallVisible, setPaywallVisible] = useState(false);
 
-  const userCards = cards.filter((c) => !c.isSample && !c.id.startsWith('sample-'));
+  const userCards = { length: countFreeCards(cards) };
   const hasSampleCards = cards.some((c) => c.isSample || c.id.startsWith('sample-'));
   const atLimit = !isPro && userCards.length >= FREE_CARD_LIMIT;
   const usedSlots = Math.min(userCards.length, FREE_CARD_LIMIT);

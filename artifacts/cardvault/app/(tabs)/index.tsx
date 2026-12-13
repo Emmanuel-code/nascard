@@ -25,7 +25,7 @@ import { AppTutorialModal } from '@/components/AppTutorialModal';
 import { CardQuickActionSheet } from '@/components/CardQuickActionSheet';
 import { ProPaywall } from '@/components/ProPaywall';
 import { StackedCardDeck } from '@/components/StackedCardDeck';
-import { useCards } from '@/contexts/CardContext';
+import { FREE_CARD_LIMIT, countFreeCards, useCards } from '@/contexts/CardContext';
 import { useProfile } from '@/contexts/ProfileContext';
 import { usePro } from '@/contexts/ProContext';
 import { useOrg } from '@/contexts/OrgContext';
@@ -33,8 +33,6 @@ import { useColors } from '@/hooks/useColors';
 import { useNearbyCard } from '@/hooks/useNearbyCard';
 import type { Card } from '@/types/card';
 import { getDaysUntilExpiry } from '@/types/card';
-
-const FREE_CARD_LIMIT = 5;
 
 const HOME_FILTERS = [
   { key: 'all', label: 'All', icon: 'wallet-outline' },
@@ -69,8 +67,10 @@ export default function HomeScreen() {
   };
 
   const myCards = cards.filter((c) => c.profileId === profile.activeProfile);
-  const userCards = myCards.filter((c) => !c.isSample && !c.id.startsWith('sample-'));
-  const atLimit = !isPro && userCards.length >= FREE_CARD_LIMIT;
+  // Free limit is 5 cards TOTAL across personal/work/student — never per
+  // category. Switching profile must not reset the quota.
+  const userCardCount = countFreeCards(cards);
+  const atLimit = !isPro && userCardCount >= FREE_CARD_LIMIT;
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
 
   const displayedCards = useMemo(() => {
@@ -269,7 +269,7 @@ export default function HomeScreen() {
                       { color: isPro ? colors.primary : colors.mutedForeground },
                     ]}
                   >
-                    {isPro ? 'PRO' : `${Math.min(userCards.length, FREE_CARD_LIMIT)}/${FREE_CARD_LIMIT}`}
+                    {isPro ? 'PRO' : `${Math.min(userCardCount, FREE_CARD_LIMIT)}/${FREE_CARD_LIMIT}`}
                   </Text>
                 </TouchableOpacity>
 

@@ -28,15 +28,28 @@ const DEBOUNCE_MS = 600;
 // share import, backup restore, org join) respects it — not just add-card UI.
 export const FREE_CARD_LIMIT = 5;
 const PRO_STATUS_KEY = '@nascard:pro_status';
+const PRO_EXPIRES_AT_KEY = '@nascard:pro_expires_at';
+
+/** Real cards counting toward the free quota: TOTAL across every
+ * profile/category (personal/work/student) and card type. Category or
+ * profile creation/switching never resets it. Samples never count. */
+export function countFreeCards(all: Card[]): number {
+  return all.filter((c) => !c.isSample && !c.id.startsWith('sample-')).length;
+}
 
 async function assertWithinFreeLimit(resultingCards: Card[]): Promise<void> {
-  const realCount = resultingCards.filter((c) => !c.isSample).length;
+  const realCount = countFreeCards(resultingCards);
   if (realCount <= FREE_CARD_LIMIT) return;
-  const pro = await AsyncStorage.getItem(PRO_STATUS_KEY).catch(() => null);
-  if (pro === 'true') return;
+  const [pro, expiresAt] = await AsyncStorage.multiGet([
+    PRO_STATUS_KEY,
+    PRO_EXPIRES_AT_KEY,
+  ]).catch(() => [] as [string, string | null][]);
+  const expiryMs = Number(expiresAt?.[1]);
+  // Pro is unlimited only while unexpired; a stale flag must not bypass.
+  if (pro?.[1] === 'true' && Number.isFinite(expiryMs) && expiryMs > Date.now()) return;
   throw new Error(
     `Free plan limit reached: nascard Free holds ${FREE_CARD_LIMIT} cards and this would make ${realCount}. ` +
-      'Delete a card or upgrade to Pro (GH₵19/month) — nothing was added or removed.',
+      'That is 5 total across personal, work and student. Delete a card or upgrade to Pro (GH₵19/month) — nothing was added or removed.',
   );
 }
 
@@ -180,7 +193,9 @@ const INITIAL_SAMPLE_CARDS: Card[] = [
 ];
 
 export function CardProvider({ children }: { children: React.ReactNode }) {
-  const [cards, setCards] = useState<Card[]>([]);
+  const [cards, setCardsState] = useState<Card[]>([]);
+  const cardsRef = useRef<Card[]>([]);
+  const setCards = useCallback((next: Card[]) => { cardsRef.current = next; setCardsState(next); }, []);
   const [isLoading, setIsLoading] = useState(true);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -397,10 +412,11 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
         createdAt: data.createdAt || now,
         updatedAt: data.updatedAt || now,
       };
-      const updated = [...cards.filter((c) => c.id !== cardId), card];
+      const current = cardsRef.current;
+      const updated = [...current.filter((c) => c.id !== cardId), card];
       // Only a genuinely new card can breach the limit; edits/re-issues of
       // an existing card always go through.
-      if (!cards.some((c) => c.id === cardId)) {
+      if (!current.some((c) => c.id === cardId)) {
         await assertWithinFreeLimit(updated);
       }
       await persist(updated);
@@ -472,12 +488,13 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
         await assertWithinFreeLimit(refreshed);
         await persist(refreshed);
       } else {
-        const existingIds = new Set(cards.map((c) => c.id));
+        const current = cardsRef.current;
+        const existingIds = new Set(current.map((c) => c.id));
         const toAdd = incoming
           .filter((c) => !existingIds.has(c.id))
           .map((c) => ({ ...c, updatedAt: now }));
-        await assertWithinFreeLimit([...cards, ...toAdd]);
-        await persist([...cards, ...toAdd]);
+        await assertWithinFreeLimit([...current, ...toAdd]);
+        await persist([...current, ...toAdd]);
       }
     },
     [cards, persist],
