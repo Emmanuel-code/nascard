@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,29 +15,18 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useCards } from '@/contexts/CardContext';
-import { useAuth } from '@/contexts/AuthContext';
-import { usePro } from '@/contexts/ProContext';
 import { decryptCards, exportBackup, importBackupFile } from '@/lib/backup';
-import {
-  clearCloudPassword,
-  deleteCloudBackup,
-  downloadCloudBackup,
-  getCloudBackupInfo,
-  saveCloudPassword,
-  uploadCloudBackup,
-} from '@/lib/cloudBackup';
 import { useColors } from '@/hooks/useColors';
 
+const MIN_BACKUP_PASSWORD_LENGTH = 8;
+
 type LocalStep = 'menu' | 'backup-pw' | 'backup-confirm' | 'restore-pick' | 'restore-pw' | 'restore-preview';
-type AuthMode = 'idle' | 'sign-in' | 'sign-up';
 
 export default function BackupScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { cards, importCards } = useCards();
-  const { user, signIn, signUp, signOut } = useAuth();
-  const { isPro } = usePro();
 
   // ── Local Backup state ──────────────────────────────────────────────────────
   const [step, setStep] = useState<LocalStep>('menu');
@@ -48,24 +37,7 @@ export default function BackupScreen() {
   const [pendingCards, setPendingCards] = useState<any[]>([]);
   const [showPw, setShowPw] = useState(false);
 
-  // ── Cloud Sync state ────────────────────────────────────────────────────────
-  const [authMode, setAuthMode] = useState<AuthMode>('idle');
-  const [authEmail, setAuthEmail] = useState('');
-  const [authPassword, setAuthPassword] = useState('');
-  const [cloudPw, setCloudPw] = useState('');
-  const [cloudPwConfirm, setCloudPwConfirm] = useState('');
-  const [cloudBusy, setCloudBusy] = useState(false);
-  const [cloudInfo, setCloudInfo] = useState<{ cardCount: number; updatedAt: string } | null>(null);
-  const [showCloudPw, setShowCloudPw] = useState(false);
-  const [cloudSetupStep, setCloudSetupStep] = useState<'overview' | 'set-password' | 'done'>('overview');
-
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
-
-  useEffect(() => {
-    if (user) {
-      getCloudBackupInfo().then(setCloudInfo).catch(() => {});
-    }
-  }, [user]);
 
   const resetLocal = () => {
     setPassword(''); setConfirmPw('');
@@ -75,18 +47,29 @@ export default function BackupScreen() {
 
   // ── LOCAL BACKUP HANDLERS ──────────────────────────────────────────────────
   const handleLocalBackup = async () => {
-    if (!password) return;
+    if (password.length < MIN_BACKUP_PASSWORD_LENGTH) {
+      Alert.alert(
+        'Password too short',
+        `Use a backup password with at least ${MIN_BACKUP_PASSWORD_LENGTH} characters. Anyone with the file can try to guess a short password offline.`,
+      );
+      return;
+    }
     if (password !== confirmPw) {
       Alert.alert('Passwords do not match', 'Please re-enter matching passwords.');
       return;
     }
     setBusy(true);
     try {
-      await exportBackup(cards, password);
+      const { warnings } = await exportBackup(cards, password);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert('Backup saved!', `${cards.length} card${cards.length !== 1 ? 's' : ''} backed up. Save the file to iCloud Drive, Google Drive, or any cloud storage.`, [
-        { text: 'Done', onPress: () => { resetLocal(); setStep('menu'); } },
-      ]);
+      Alert.alert(
+        'Backup saved!',
+        `${cards.length} card${cards.length !== 1 ? 's' : ''} backed up. Save the file somewhere safe.` +
+          (warnings.length > 0 ? `\n\nPlease note:\n${warnings.join('\n')}` : ''),
+        [
+          { text: 'Done', onPress: () => { resetLocal(); setStep('menu'); } },
+        ],
+      );
     } catch (e: any) {
       Alert.alert('Export failed', e.message ?? 'Unknown error.');
     } finally {
@@ -138,251 +121,20 @@ export default function BackupScreen() {
     }
   };
 
-  // ── CLOUD AUTH HANDLERS ───────────────────────────────────────────────────
-  const handleAuth = async () => {
-    if (!authEmail.includes('@') || authPassword.length < 6) {
-      Alert.alert('Invalid input', 'Please enter a valid email and a password with at least 6 characters.');
-      return;
-    }
-    setCloudBusy(true);
-    try {
-      if (authMode === 'sign-up') {
-        await signUp(authEmail, authPassword);
-        Alert.alert('Account created! ✅', 'Check your email to confirm your account, then sign in.');
-      } else {
-        await signIn(authEmail, authPassword);
-      }
-      setAuthMode('idle');
-      setAuthEmail(''); setAuthPassword('');
-    } catch (e: any) {
-      Alert.alert('Authentication failed', e.message ?? 'Please try again.');
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleSetCloudPassword = async () => {
-    if (cloudPw.length < 6) {
-      Alert.alert('Too short', 'Please use a backup password with at least 6 characters.');
-      return;
-    }
-    if (cloudPw !== cloudPwConfirm) {
-      Alert.alert('Passwords do not match', 'Re-enter your backup encryption password.');
-      return;
-    }
-    setCloudBusy(true);
-    try {
-      await saveCloudPassword(cloudPw);
-      await uploadCloudBackup(cards, cloudPw);
-      const info = await getCloudBackupInfo();
-      setCloudInfo(info);
-      setCloudSetupStep('done');
-      setCloudPw(''); setCloudPwConfirm('');
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    } catch (e: any) {
-      Alert.alert('Cloud backup failed', e.message ?? 'Please try again.');
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleManualSync = async () => {
-    setCloudBusy(true);
-    try {
-      const { loadCloudPassword } = await import('@/lib/cloudBackup');
-      const pw = await loadCloudPassword();
-      if (!pw) {
-        Alert.alert('No encryption password set', 'Please set up your backup encryption password first.');
-        setCloudSetupStep('set-password');
-        return;
-      }
-      await uploadCloudBackup(cards, pw);
-      const info = await getCloudBackupInfo();
-      setCloudInfo(info);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert('Synced! ✅', `${info?.cardCount ?? 0} cards backed up to your secure cloud vault.`);
-    } catch (e: any) {
-      Alert.alert('Sync failed', e.message ?? 'Please try again.');
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleCloudRestore = async () => {
-    setCloudBusy(true);
-    try {
-      const { loadCloudPassword } = await import('@/lib/cloudBackup');
-      const pw = await loadCloudPassword();
-      if (!pw) {
-        Alert.alert('No encryption password', 'You need to enter your backup encryption password to restore.');
-        return;
-      }
-      const restored = await downloadCloudBackup(pw);
-      Alert.alert(
-        'Restore from Cloud?',
-        `Found ${restored.length} card${restored.length !== 1 ? 's' : ''} in your cloud vault. How would you like to restore them?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Merge', onPress: () => importCards(restored, 'merge').then(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)) },
-          { text: 'Replace All', style: 'destructive', onPress: () => importCards(restored, 'replace').then(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)) },
-        ]
-      );
-    } catch (e: any) {
-      Alert.alert('Restore failed', e.message ?? 'Please try again.');
-    } finally {
-      setCloudBusy(false);
-    }
-  };
-
-  const handleSignOut = () => {
-    Alert.alert('Sign out of Cloud Sync?', 'Your local cards will remain safe on this device.', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Sign Out', style: 'destructive', onPress: async () => {
-          await signOut();
-          await clearCloudPassword();
-          setCloudInfo(null);
-          setCloudSetupStep('overview');
-        }
-      },
-    ]);
-  };
-
   const s = styles(colors, topPad);
 
   // ─── RENDER HELPERS ────────────────────────────────────────────────────────
 
-  const renderCloudSection = () => {
-    if (!isPro) {
-      return (
-        <View style={s.cloudProGate}>
-          <Ionicons name="cloud-outline" size={36} color={colors.accent} />
-          <Text style={s.cloudProTitle}>Auto Cloud Sync</Text>
-          <Text style={s.cloudProSubtitle}>
-            Upgrade to Pro to automatically back up your encrypted cards to the cloud. Never lose your wallet again.
-          </Text>
-          <TouchableOpacity style={s.upgradeBtn} onPress={() => router.push('/org/pro-paywall' as any)}>
-            <Text style={s.upgradeBtnText}>⚡ Upgrade to Pro</Text>
-          </TouchableOpacity>
-        </View>
-      );
-    }
-
-    // Pro user — not signed in
-    if (!user) {
-      if (authMode !== 'idle') {
-        return (
-          <View style={s.authCard}>
-            <Text style={s.authTitle}>{authMode === 'sign-up' ? 'Create Cloud Account' : 'Sign in to Cloud Sync'}</Text>
-            <TextInput
-              style={s.input}
-              placeholder="Email address"
-              placeholderTextColor={colors.subtext}
-              autoCapitalize="none"
-              keyboardType="email-address"
-              value={authEmail}
-              onChangeText={setAuthEmail}
-            />
-            <TextInput
-              style={s.input}
-              placeholder="Password (min 6 characters)"
-              placeholderTextColor={colors.subtext}
-              secureTextEntry
-              value={authPassword}
-              onChangeText={setAuthPassword}
-            />
-            <TouchableOpacity style={s.primaryBtn} onPress={handleAuth} disabled={cloudBusy}>
-              {cloudBusy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>{authMode === 'sign-up' ? 'Create Account' : 'Sign In'}</Text>}
-            </TouchableOpacity>
-            <TouchableOpacity onPress={() => setAuthMode('idle')}>
-              <Text style={s.linkText}>Cancel</Text>
-            </TouchableOpacity>
-          </View>
-        );
-      }
-      return (
-        <View style={s.cloudProGate}>
-          <Ionicons name="cloud-offline-outline" size={36} color={colors.subtext} />
-          <Text style={s.cloudProTitle}>Cloud Sync · Pro</Text>
-          <Text style={s.cloudProSubtitle}>Sign in to your nascard cloud account to enable automatic encrypted backups.</Text>
-          <TouchableOpacity style={s.primaryBtn} onPress={() => setAuthMode('sign-in')}>
-            <Text style={s.primaryBtnText}>Sign In</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={[s.primaryBtn, { backgroundColor: colors.surface, marginTop: 8 }]} onPress={() => setAuthMode('sign-up')}>
-            <Text style={[s.primaryBtnText, { color: colors.accent }]}>Create Account</Text>
-          </TouchableOpacity>
-        </View>
-      );
-    }
-
-    // Pro user, signed in, needs to set up encryption password
-    if (cloudSetupStep === 'set-password' || (!cloudInfo && cloudSetupStep !== 'done')) {
-      return (
-        <View style={s.authCard}>
-          <Ionicons name="key-outline" size={28} color={colors.accent} style={{ marginBottom: 8 }} />
-          <Text style={s.authTitle}>Set Backup Password</Text>
-          <Text style={s.authSubtitle}>This password encrypts your cards before they leave your device. Even we can't see them. Don't lose this password!</Text>
-          <TextInput
-            style={s.input}
-            placeholder="Encryption password"
-            placeholderTextColor={colors.subtext}
-            secureTextEntry={!showCloudPw}
-            value={cloudPw}
-            onChangeText={setCloudPw}
-          />
-          <TextInput
-            style={s.input}
-            placeholder="Confirm password"
-            placeholderTextColor={colors.subtext}
-            secureTextEntry={!showCloudPw}
-            value={cloudPwConfirm}
-            onChangeText={setCloudPwConfirm}
-          />
-          <TouchableOpacity style={s.showToggle} onPress={() => setShowCloudPw(v => !v)}>
-            <Text style={s.linkText}>{showCloudPw ? 'Hide' : 'Show'} password</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={s.primaryBtn} onPress={handleSetCloudPassword} disabled={cloudBusy}>
-            {cloudBusy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>Enable Cloud Sync</Text>}
-          </TouchableOpacity>
-        </View>
-      );
-    }
-
-    // Pro user, signed in, synced
-    return (
-      <View style={s.cloudStatusCard}>
-        <View style={s.cloudStatusHeader}>
-          <View style={s.cloudOnlineDot} />
-          <Text style={s.cloudStatusTitle}>Cloud Sync Active</Text>
-        </View>
-        <Text style={s.cloudStatusEmail}>{user.email}</Text>
-        {cloudInfo && (
-          <View style={s.cloudMetaRow}>
-            <View style={s.cloudMeta}>
-              <Text style={s.cloudMetaVal}>{cloudInfo.cardCount}</Text>
-              <Text style={s.cloudMetaLabel}>Cards backed up</Text>
-            </View>
-            <View style={s.cloudMeta}>
-              <Text style={s.cloudMetaVal}>{new Date(cloudInfo.updatedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</Text>
-              <Text style={s.cloudMetaLabel}>Last synced</Text>
-            </View>
-          </View>
-        )}
-        <TouchableOpacity style={s.primaryBtn} onPress={handleManualSync} disabled={cloudBusy}>
-          {cloudBusy
-            ? <ActivityIndicator color="#fff" />
-            : <><Ionicons name="cloud-upload-outline" size={16} color="#fff" /><Text style={[s.primaryBtnText, { marginLeft: 6 }]}>Sync Now</Text></>}
-        </TouchableOpacity>
-        <TouchableOpacity style={[s.primaryBtn, { backgroundColor: colors.surface, marginTop: 8 }]} onPress={handleCloudRestore} disabled={cloudBusy}>
-          <Ionicons name="cloud-download-outline" size={16} color={colors.accent} />
-          <Text style={[s.primaryBtnText, { color: colors.accent, marginLeft: 6 }]}>Restore from Cloud</Text>
-        </TouchableOpacity>
-        <TouchableOpacity onPress={handleSignOut} style={{ marginTop: 16, alignSelf: 'center' }}>
-          <Text style={[s.linkText, { color: colors.danger ?? '#EF4444' }]}>Sign Out</Text>
-        </TouchableOpacity>
-      </View>
-    );
-  };
+  const renderCloudSection = () => (
+    <View style={s.cloudProGate}>
+      <Ionicons name="cloud-offline-outline" size={36} color={colors.subtext} />
+      <Text style={s.cloudProTitle}>Cloud Sync Temporarily Unavailable</Text>
+      <Text style={s.cloudProSubtitle}>
+        We turned cloud backup off while we rebuild it with proper account sign-in. Your cards stay
+        on this device — use the password-encrypted file backup below to keep a copy you control.
+      </Text>
+    </View>
+  );
 
   // ─── MAIN RENDER ──────────────────────────────────────────────────────────
 
@@ -390,7 +142,7 @@ export default function BackupScreen() {
     <ScrollView style={[s.container]} contentContainerStyle={{ paddingBottom: 40 }}>
       {/* Header */}
       <View style={s.header}>
-        <TouchableOpacity style={s.backBtn} onPress={() => { if (step !== 'menu') { resetLocal(); setStep('menu'); } else { router.back(); } }}>
+        <TouchableOpacity style={s.backBtn} accessibilityLabel="Go back" accessibilityRole="button" onPress={() => { if (step !== 'menu') { resetLocal(); setStep('menu'); } else { router.back(); } }}>
           <Ionicons name="chevron-back" size={22} color={colors.text} />
         </TouchableOpacity>
         <Text style={s.headerTitle}>Vault Backup</Text>
@@ -399,7 +151,7 @@ export default function BackupScreen() {
 
       {/* ── CLOUD SYNC SECTION ── */}
       <View style={s.section}>
-        <Text style={s.sectionLabel}>☁️  CLOUD SYNC {isPro ? '· PRO' : ''}</Text>
+        <Text style={s.sectionLabel}>☁️  CLOUD SYNC</Text>
         {renderCloudSection()}
       </View>
 
@@ -410,13 +162,13 @@ export default function BackupScreen() {
         {step === 'menu' && (
           <View style={s.localCard}>
             <Text style={s.localCardTitle}>Manual Backup</Text>
-            <Text style={s.localCardSub}>Export an AES-encrypted file to iCloud Drive, Google Drive, or email.</Text>
-            <TouchableOpacity style={s.actionRow} onPress={() => setStep('backup-pw')} disabled={busy}>
+            <Text style={s.localCardSub}>Export a password-encrypted file to iCloud Drive, Google Drive, or email. Keep the password safe — without it the backup cannot be opened.</Text>
+            <TouchableOpacity style={s.actionRow} onPress={() => setStep('backup-pw')} disabled={busy} accessibilityLabel="Export backup file" accessibilityRole="button">
               <Ionicons name="archive-outline" size={20} color={colors.accent} />
               <Text style={s.actionRowText}>Export Backup File</Text>
               <Ionicons name="chevron-forward" size={16} color={colors.subtext} />
             </TouchableOpacity>
-            <TouchableOpacity style={s.actionRow} onPress={handleLocalRestore} disabled={busy}>
+            <TouchableOpacity style={s.actionRow} onPress={handleLocalRestore} disabled={busy} accessibilityLabel="Restore from backup file" accessibilityRole="button">
               {busy ? <ActivityIndicator size="small" color={colors.accent} /> : <Ionicons name="folder-open-outline" size={20} color={colors.accent} />}
               <Text style={s.actionRowText}>Restore from File</Text>
               <Ionicons name="chevron-forward" size={16} color={colors.subtext} />
@@ -427,8 +179,20 @@ export default function BackupScreen() {
         {step === 'backup-pw' && (
           <View style={s.authCard}>
             <Text style={s.authTitle}>Set Export Password</Text>
-            <TextInput style={s.input} placeholder="Encryption password" placeholderTextColor={colors.subtext} secureTextEntry={!showPw} value={password} onChangeText={setPassword} />
-            <TouchableOpacity style={s.primaryBtn} onPress={() => { if (!password) return; setStep('backup-confirm'); }}>
+            <Text style={s.authSubtitle}>At least {MIN_BACKUP_PASSWORD_LENGTH} characters. You will need this exact password to restore.</Text>
+            <TextInput style={s.input} placeholder="Encryption password (min 8 characters)" placeholderTextColor={colors.subtext} secureTextEntry={!showPw} value={password} onChangeText={setPassword} accessibilityLabel="Backup encryption password" />
+            <TouchableOpacity
+              style={s.primaryBtn}
+              accessibilityLabel="Continue to confirm backup password"
+              accessibilityRole="button"
+              onPress={() => {
+                if (password.length < MIN_BACKUP_PASSWORD_LENGTH) {
+                  Alert.alert('Password too short', `Use at least ${MIN_BACKUP_PASSWORD_LENGTH} characters.`);
+                  return;
+                }
+                setStep('backup-confirm');
+              }}
+            >
               <Text style={s.primaryBtnText}>Continue</Text>
             </TouchableOpacity>
             <TouchableOpacity onPress={() => { resetLocal(); setStep('menu'); }}><Text style={s.linkText}>Cancel</Text></TouchableOpacity>

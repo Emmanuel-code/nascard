@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -9,28 +9,30 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { usePro } from '@/contexts/ProContext';
+import { PRO_PRICE_ANNUAL_GHS, PRO_PRICE_MONTHLY_GHS, usePro } from '@/contexts/ProContext';
+import { useProfile } from '@/contexts/ProfileContext';
 import { useColors } from '@/hooks/useColors';
 
 const FEATURE_PILLARS = [
   {
     icon: 'shield-checkmark',
-    title: 'Bank-Grade Vault Security',
-    sub: 'Biometric PIN lock, AES-256 encrypted cloud backup & instant restore.',
+    title: 'PIN / Biometric Lock',
+    sub: 'Lock the app with your PIN or biometrics. Cards are stored on this device.',
   },
   {
     icon: 'cube',
-    title: 'Unlimited Cards & 3D Holograms',
-    sub: 'Store unlimited IDs, loyalty, medical & work passes with 3D flip physics.',
+    title: 'Unlimited Cards',
+    sub: 'Store IDs, loyalty, medical & work passes beyond the 5-card free limit.',
   },
   {
     icon: 'scan',
-    title: 'AI Scanner & 60s Security QR',
-    sub: 'Instant camera OCR auto-fill & single-tap encrypted verification QR.',
+    title: 'On-Device Card Scanning',
+    sub: 'ML Kit text recognition on your phone auto-fills card details. Optional cloud AI is only used with your consent.',
   },
 ];
 
@@ -44,25 +46,28 @@ interface PlanOption {
   badge?: string;
 }
 
+// Price table: see ProContext.tsx — Pro is GH₵19/month
+// (annual = GH₵228/year, i.e. GH₵19/month billed yearly).
 const PRO_PLANS: PlanOption[] = [
-  {
-    id: 'annual',
-    title: 'Annual Membership',
-    sub: 'Save ~35% vs monthly billing',
-    amountGhs: 228,
-    priceDisplay: 'GH₵ 228',
-    period: '/yr',
-    badge: 'BEST VALUE',
-  },
   {
     id: 'monthly',
     title: 'Monthly Plan',
-    sub: 'Flexible monthly billing',
-    amountGhs: 29,
-    priceDisplay: 'GH₵ 29',
+    sub: 'GH₵19 for one month of Pro',
+    amountGhs: PRO_PRICE_MONTHLY_GHS,
+    priceDisplay: 'GH₵ 19',
     period: '/mo',
   },
+  {
+    id: 'annual',
+    title: 'Annual Plan',
+    sub: 'GH₵19/month, billed GH₵228 once a year',
+    amountGhs: PRO_PRICE_ANNUAL_GHS,
+    priceDisplay: 'GH₵ 228',
+    period: '/yr',
+  },
 ];
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 interface Props {
   visible: boolean;
@@ -74,10 +79,30 @@ export function ProPaywall({ visible, onClose }: Props) {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { checkProStatus } = usePro();
+  const { profile } = useProfile();
 
   const [selectedPlan, setSelectedPlan] = useState<PlanOption>(PRO_PLANS[0]!);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ text: string; ok: boolean } | null>(null);
+  // Checkout/restore identity: the email used at purchase. Prefilled from the
+  // profile when set; never a hardcoded address.
+  const [email, setEmail] = useState(profile.email || '');
+
+  useEffect(() => {
+    if (visible && profile.email) setEmail(profile.email);
+  }, [visible, profile.email]);
+
+  const validEmail = (): string | null => {
+    const trimmed = email.trim().toLowerCase();
+    if (!EMAIL_RE.test(trimmed)) {
+      setMessage({
+        text: 'Enter the email address you want Pro linked to — you will need the same email to restore it.',
+        ok: false,
+      });
+      return null;
+    }
+    return trimmed;
+  };
 
   const topPad = Platform.OS === 'web' ? 0 : insets.top;
 
@@ -87,27 +112,38 @@ export function ProPaywall({ visible, onClose }: Props) {
     try {
       await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
+      const userEmail = validEmail();
+      if (!userEmail) return;
+
       const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
-      const userEmail = 'user@nascard.app';
 
       const resp = await fetch(`${apiBase}/api/paystack/pro-checkout`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: userEmail,
+          plan: selectedPlan.id,
+          // Display amount only — the server must charge its own catalog
+          // price for this plan and ignore any client-sent amount.
           amount: selectedPlan.amountGhs,
         }),
       });
 
       if (resp.ok) {
         const data = await resp.json();
+        if (!data.authorizationUrl || !data.reference) {
+          // Never invent a reference: Pro can only be verified against the
+          // server-issued Paystack reference.
+          setMessage({ text: 'Payment gateway did not return a checkout reference. Please try again.', ok: false });
+          return;
+        }
         onClose();
         router.push({
           pathname: '/org/payment',
           params: {
             authorizationUrl: data.authorizationUrl || '',
             orgId: 'pro_pass',
-            reference: data.reference || `nascard_pro_${selectedPlan.id}_${Date.now()}`,
+            reference: data.reference,
             memberName: `CardVault Pro (${selectedPlan.title})`,
             memberEmail: userEmail,
           },
@@ -127,8 +163,11 @@ export function ProPaywall({ visible, onClose }: Props) {
     setLoading(true);
     setMessage(null);
     try {
+      const userEmail = validEmail();
+      if (!userEmail) return;
       await Haptics.selectionAsync();
-      const isProActive = await checkProStatus();
+      // Restore requires the email used at purchase.
+      const isProActive = await checkProStatus(userEmail);
       if (isProActive) {
         await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setMessage({ text: 'Pro Membership restored successfully!', ok: true });
@@ -136,7 +175,10 @@ export function ProPaywall({ visible, onClose }: Props) {
           onClose();
         }, 1800);
       } else {
-        setMessage({ text: 'No active Pro subscription found for your account.', ok: false });
+        setMessage({
+          text: `No active Pro subscription found for ${userEmail}. Check you entered the email used at purchase.`,
+          ok: false,
+        });
       }
     } catch {
       setMessage({ text: 'Restore check failed. Please try again.', ok: false });
@@ -150,13 +192,23 @@ export function ProPaywall({ visible, onClose }: Props) {
       <View style={[styles.root, { backgroundColor: colors.background, paddingTop: topPad + 16 }]}>
         {/* Header */}
         <View style={styles.header}>
-          <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+          <TouchableOpacity
+            onPress={onClose}
+            style={styles.closeBtn}
+            accessibilityLabel="Close Pro paywall"
+            accessibilityRole="button"
+          >
             <Ionicons name="close" size={22} color={colors.mutedForeground} />
           </TouchableOpacity>
         </View>
 
         {/* Paywall Content */}
-        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scroll}>
+        <ScrollView
+          style={{ flex: 1 }}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={styles.scroll}
+          keyboardShouldPersistTaps="handled"
+        >
           {/* Crown badge */}
           <View style={[styles.crownBadge, { backgroundColor: colors.primary + '22' }]}>
             <Text style={styles.crownEmoji}>👑</Text>
@@ -164,16 +216,35 @@ export function ProPaywall({ visible, onClose }: Props) {
 
           <Text style={[styles.title, { color: colors.foreground }]}>Unlock CardVault Pro</Text>
           <Text style={[styles.subtitle, { color: colors.mutedForeground }]}>
-            Join over 50,000+ members organizing all physical cards digitally with bank-grade security.
+            Keep unlimited cards in one place, locked with your PIN or biometrics.
           </Text>
 
           {/* Social Trust Badge */}
           <View style={[styles.trustBadge, { backgroundColor: colors.card, borderColor: colors.border }]}>
-            <Ionicons name="star" size={14} color="#F59E0B" />
+            <Ionicons name="shield-checkmark" size={14} color={colors.primary} />
             <Text style={[styles.trustText, { color: colors.foreground }]}>
-              4.9/5 Rating · Unlimited Cards & Cloud Restore
+              GH₵19/month · On-device scanning · PIN/biometric lock
             </Text>
           </View>
+
+          {/* Purchase email */}
+          <Text style={[styles.emailLabel, { color: colors.mutedForeground }]}>
+            EMAIL FOR PRO (USED TO RESTORE)
+          </Text>
+          <TextInput
+            value={email}
+            onChangeText={setEmail}
+            placeholder="you@example.com"
+            placeholderTextColor={colors.mutedForeground}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            autoCorrect={false}
+            accessibilityLabel="Email address for Pro subscription"
+            style={[
+              styles.emailInput,
+              { color: colors.foreground, backgroundColor: colors.card, borderColor: colors.border },
+            ]}
+          />
 
           {/* Billing Tier Switcher */}
           <View style={styles.tierContainer}>
@@ -182,6 +253,9 @@ export function ProPaywall({ visible, onClose }: Props) {
               return (
                 <TouchableOpacity
                   key={plan.id}
+                  accessibilityLabel={`${plan.title}, ${plan.priceDisplay}${plan.period}`}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: isSelected }}
                   activeOpacity={0.88}
                   onPress={() => {
                     Haptics.selectionAsync();
@@ -252,7 +326,15 @@ export function ProPaywall({ visible, onClose }: Props) {
             ))}
           </View>
 
-          {/* Error / Info Message */}
+        </ScrollView>
+
+        {/* Sticky footer: CTA + legal always reachable, even on small screens */}
+        <View
+          style={[
+            styles.footer,
+            { borderTopColor: colors.border, paddingBottom: Math.max(insets.bottom, 16) },
+          ]}
+        >
           {message && (
             <View
               style={[
@@ -274,10 +356,12 @@ export function ProPaywall({ visible, onClose }: Props) {
             </View>
           )}
 
-          {/* Main CTA */}
           <TouchableOpacity
             onPress={handleSubscribe}
             disabled={loading}
+            accessibilityLabel={`Subscribe to Pro, ${selectedPlan.priceDisplay}${selectedPlan.period}`}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: loading }}
             style={[styles.cta, { backgroundColor: colors.primary, opacity: loading ? 0.7 : 1 }]}
             activeOpacity={0.88}
           >
@@ -291,14 +375,24 @@ export function ProPaywall({ visible, onClose }: Props) {
             )}
           </TouchableOpacity>
 
-          <TouchableOpacity onPress={handleRestorePurchases} disabled={loading} style={styles.alreadyLink}>
-            <Text style={[styles.alreadyText, { color: colors.primary }]}>Already subscribed? Check Status</Text>
+          <TouchableOpacity
+            onPress={handleRestorePurchases}
+            disabled={loading}
+            accessibilityLabel="Restore Pro using the email used at purchase"
+            accessibilityRole="button"
+            style={styles.alreadyLink}
+          >
+            <Text style={[styles.alreadyText, { color: colors.primary }]}>
+              Already subscribed? Restore with purchase email
+            </Text>
           </TouchableOpacity>
 
           <Text style={[styles.legalNote, { color: colors.mutedForeground }]}>
-            Subscriptions auto-renew unless cancelled. Paystack Mobile Money & Card checkout.
+            GH₵19/month or GH₵228/year, paid via Paystack (Mobile Money & card). Pro runs for the
+            period you pay for and does not renew automatically — renew in the app before it
+            expires. Pro is linked to the email above; use the same email to restore.
           </Text>
-        </ScrollView>
+        </View>
       </View>
     </Modal>
   );
@@ -307,8 +401,19 @@ export function ProPaywall({ visible, onClose }: Props) {
 const styles = StyleSheet.create({
   root: { flex: 1 },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', paddingHorizontal: 16, paddingBottom: 8 },
-  closeBtn: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
-  scroll: { paddingHorizontal: 20, paddingBottom: 40 },
+  closeBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  scroll: { paddingHorizontal: 20, paddingBottom: 16 },
+  footer: { paddingHorizontal: 20, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth },
+  emailLabel: { fontSize: 11, fontFamily: 'Inter_700Bold', letterSpacing: 0.8, marginBottom: 6 },
+  emailInput: {
+    height: 48,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    fontSize: 14,
+    fontFamily: 'Inter_500Medium',
+    marginBottom: 16,
+  },
   crownBadge: { width: 60, height: 60, borderRadius: 30, alignItems: 'center', justifyContent: 'center', alignSelf: 'center', marginBottom: 12 },
   crownEmoji: { fontSize: 28 },
   title: { fontSize: 24, fontFamily: 'Inter_700Bold', textAlign: 'center', marginBottom: 6 },
@@ -348,6 +453,6 @@ const styles = StyleSheet.create({
   alreadyLink: { alignItems: 'center', paddingVertical: 10 },
   alreadyText: { fontSize: 14, fontFamily: 'Inter_500Medium' },
   legalNote: { fontSize: 11, fontFamily: 'Inter_400Regular', textAlign: 'center', lineHeight: 16, marginTop: 12 },
-  messageBanner: { flexDirection: 'row', alignItems: 'center', gap: 8, padding: 12, borderRadius: 12, borderWidth: 1, marginBottom: 16 },
+  messageBanner: { flexDirection: 'row', alignItems: 'center', gap: 8, padding: 12, borderRadius: 12, borderWidth: 1, marginBottom: 12 },
   messageText: { flex: 1, fontSize: 13, fontFamily: 'Inter_400Regular' },
 });

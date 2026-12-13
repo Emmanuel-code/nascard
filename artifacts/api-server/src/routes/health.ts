@@ -1,11 +1,39 @@
 import { Router, type IRouter } from "express";
 import { HealthCheckResponse } from "@workspace/api-zod";
+import { supabase, isSupabaseConfigured } from "../lib/supabase";
 
 const router: IRouter = Router();
 
-router.get("/healthz", (_req, res) => {
-  const data = HealthCheckResponse.parse({ status: "ok" });
-  res.json(data);
+const DB_PING_TIMEOUT_MS = 3_000;
+
+/**
+ * Health check that actually pings the database. The old static
+ * `{ status: "ok" }` masked a dead/unconfigured DB. Returns 503 with
+ * status "degraded" when Supabase is unconfigured or unreachable, so
+ * uptime checks and Render health probes see the truth.
+ * No connection details, table contents, or error internals are exposed.
+ */
+router.get("/healthz", async (_req, res) => {
+  if (!isSupabaseConfigured || !supabase) {
+    const data = HealthCheckResponse.parse({ status: "degraded" });
+    res.status(503).json({ ...data, db: "not_configured" });
+    return;
+  }
+
+  try {
+    const ping = supabase.from("organizations").select("id").limit(1);
+    const timeout = new Promise<never>((_resolve, reject) => {
+      setTimeout(() => reject(new Error("db ping timeout")), DB_PING_TIMEOUT_MS);
+    });
+    const { error } = await Promise.race([ping, timeout]);
+    if (error) throw error;
+
+    const data = HealthCheckResponse.parse({ status: "ok" });
+    res.json({ ...data, db: "up" });
+  } catch {
+    const data = HealthCheckResponse.parse({ status: "degraded" });
+    res.status(503).json({ ...data, db: "down" });
+  }
 });
 
 router.get("/", (_req, res) => {
@@ -14,7 +42,7 @@ router.get("/", (_req, res) => {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>nascard 3D Pass & Wallet API</title>
+  <title>nascard Pass &amp; Wallet API</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     body { background: #080C16; color: #FFFFFF; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 20px; }
@@ -23,29 +51,17 @@ router.get("/", (_req, res) => {
     .dot { width: 8px; height: 8px; background: #10B981; border-radius: 50%; display: inline-block; }
     h1 { font-size: 28px; font-weight: 700; margin-bottom: 12px; }
     p { color: #94A3B8; font-size: 14px; line-height: 1.6; margin-bottom: 28px; }
-    .status-box { background: #080C16; border: 1px solid #232E45; border-radius: 14px; padding: 16px; margin-bottom: 24px; text-align: left; }
-    .status-row { display: flex; justify-content: space-between; font-size: 13px; color: #94A3B8; padding: 6px 0; border-bottom: 1px solid #1E293B; }
-    .status-row:last-child { border-bottom: none; }
-    .status-val { color: #FFFFFF; font-weight: 600; }
     .btn { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; background: #3B82F6; color: #FFFFFF; text-decoration: none; font-weight: 700; font-size: 15px; padding: 16px; border-radius: 14px; margin-bottom: 12px; }
     .footer { margin-top: 20px; font-size: 12px; color: #64748B; }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge"><span class="dot"></span> SERVER ONLINE & OPERATIONAL</div>
+    <div class="badge"><span class="dot"></span> SERVER ONLINE</div>
     <h1>nascard Cloud API</h1>
-    <p>Official backend API engine for nascard 3D Digital Card Wallet, Paystack Mobile Money payments, and Gemini 2.5 Flash Vision OCR.</p>
-    
-    <div class="status-box">
-      <div class="status-row"><span>Environment</span><span class="status-val">Production (Render Cloud)</span></div>
-      <div class="status-row"><span>OCR Engine</span><span class="status-val">⚡ Gemini 2.5 Flash (~400ms)</span></div>
-      <div class="status-row"><span>Payment Gateway</span><span class="status-val">💳 Paystack Ghana (GHS)</span></div>
-      <div class="status-row"><span>Developer</span><span class="status-val">Septnova (Emmanuel Jimah Bakeri)</span></div>
-    </div>
-
-    <a href="https://play.google.com/store/apps/details?id=com.nascard.app" class="btn">🤖 Download nascard App</a>
-    <div class="footer">© 2026 Septnova. All rights reserved. • Contact: septnova.contact@gmail.com</div>
+    <p>Backend API for the nascard digital card wallet, organization passes, and Paystack payments in Ghana (GHS).</p>
+    <a href="https://play.google.com/store/apps/details?id=com.nascard.app" class="btn">Download nascard App</a>
+    <div class="footer">&copy; 2026 Septnova. All rights reserved.</div>
   </div>
 </body>
 </html>`;

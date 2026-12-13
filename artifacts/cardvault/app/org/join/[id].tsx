@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
   Platform,
@@ -32,6 +33,7 @@ export default function MemberJoinScreen() {
 
   const [org, setOrg] = useState<Organization | null>(null);
   const [isLoadingOrg, setIsLoadingOrg] = useState(true);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   // Form State
   const [memberName, setMemberName] = useState('');
@@ -74,8 +76,9 @@ export default function MemberJoinScreen() {
           setCustomFieldsData(initData);
         }
       })
+      .catch(() => setOrg(null))
       .finally(() => setIsLoadingOrg(false));
-  }, [id, getOrgDetails]);
+  }, [id, getOrgDetails, loadAttempt]);
 
   const handleJoinSubmit = async () => {
     if (isSubmitting) return;
@@ -142,9 +145,16 @@ export default function MemberJoinScreen() {
         return;
       }
 
-      // Free org → issue card directly
-      const targetOrgId = org?.id || id || 'org_demo';
-      const result = await joinOrg(targetOrgId, {
+      if (!org) {
+        Alert.alert(
+          'Organization Not Found',
+          'This invite code does not match a real nascard organization, so no pass was issued.',
+        );
+        return;
+      }
+
+      // Free org → server issues the card
+      const result = await joinOrg(org.id, {
         memberName: memberName.trim(),
         memberEmail: memberEmail.trim(),
         photoUri,
@@ -160,7 +170,7 @@ export default function MemberJoinScreen() {
       );
     } catch (e: any) {
       console.error('💳 [CLAIM PASS ERROR]:', e);
-      Alert.alert('Claim Notice', e?.message || 'Failed to claim pass. Please try again.');
+      Alert.alert('Pass Not Issued', e?.message || 'Failed to claim pass. Nothing was added to your wallet; please try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -171,8 +181,41 @@ export default function MemberJoinScreen() {
   if (isLoadingOrg) {
     return (
       <View style={[styles.root, styles.center, { backgroundColor: colors.background }]}>
-        <Ionicons name="sparkles" size={32} color={colors.primary} />
+        <ActivityIndicator size="large" color={colors.primary} />
         <Text style={[styles.loadingText, { color: colors.foreground }]}>Loading Organization Details...</Text>
+        <Text style={{ color: colors.mutedForeground, textAlign: 'center', paddingHorizontal: 32 }}>
+          This can take up to a minute while the server wakes up.
+        </Text>
+      </View>
+    );
+  }
+
+  if (!org) {
+    return (
+      <View style={[styles.root, styles.center, { backgroundColor: colors.background, paddingHorizontal: 32 }]}>
+        <Ionicons name="alert-circle-outline" size={40} color={colors.primary} />
+        <Text style={[styles.loadingText, { color: colors.foreground, textAlign: 'center' }]}>
+          Organization not found
+        </Text>
+        <Text style={{ color: colors.mutedForeground, textAlign: 'center' }}>
+          This invite code does not match a real nascard organization, or the server could not be
+          reached. No pass can be issued until the organization is confirmed.
+        </Text>
+        <TouchableOpacity
+          onPress={() => setLoadAttempt((n) => n + 1)}
+          accessibilityLabel="Try loading the organization again"
+          accessibilityRole="button"
+          style={{ backgroundColor: colors.primary, paddingHorizontal: 24, paddingVertical: 12, borderRadius: 12 }}
+        >
+          <Text style={{ color: colors.primaryForeground, fontFamily: 'Inter_700Bold' }}>Try Again</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          onPress={() => router.back()}
+          accessibilityLabel="Go back"
+          accessibilityRole="button"
+        >
+          <Text style={{ color: colors.primary, fontFamily: 'Inter_600SemiBold' }}>Go Back</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -187,7 +230,7 @@ export default function MemberJoinScreen() {
     >
       {/* Top Bar */}
       <View style={[styles.topBar, { paddingTop: topPad + 8, borderColor: colors.border }]}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
+        <TouchableOpacity onPress={() => router.back()} style={styles.backBtn} accessibilityLabel="Close join organization" accessibilityRole="button">
           <Ionicons name="close" size={24} color={colors.foreground} />
         </TouchableOpacity>
         <Text style={[styles.topTitle, { color: colors.foreground }]}>Join Organization</Text>
@@ -213,10 +256,10 @@ export default function MemberJoinScreen() {
           <Text style={styles.orgName}>{org?.name || 'Partner Pass'}</Text>
           <Text style={styles.orgLoc}>
             <Ionicons name="location-outline" size={13} color="rgba(255,255,255,0.8)" />{' '}
-            {org?.location || 'Official Pass'}
+            {org?.location || 'Digital Pass'}
           </Text>
 
-          <Text style={styles.orgDesc}>{org?.description || 'Receive your verified digital pass.'}</Text>
+          <Text style={styles.orgDesc}>{org?.description || 'Receive your digital pass.'}</Text>
 
           {org?.membershipFee && org.membershipFee > 0 ? (
             <View style={[styles.feePill, { backgroundColor: 'rgba(255,255,255,0.2)' }]}>
@@ -229,7 +272,7 @@ export default function MemberJoinScreen() {
           ) : (
             <View style={[styles.feePill, { backgroundColor: 'rgba(255,255,255,0.2)' }]}>
               <Ionicons name="checkmark-circle" size={14} color="#FFFFFF" />
-              <Text style={styles.feePillText}>Free Official Digital Pass</Text>
+              <Text style={styles.feePillText}>Free Digital Pass</Text>
             </View>
           )}
         </View>
@@ -238,7 +281,7 @@ export default function MemberJoinScreen() {
         <View style={[styles.formCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
           <Text style={[styles.formTitle, { color: colors.foreground }]}>Enter Your Member Info</Text>
           <Text style={[styles.formSub, { color: colors.mutedForeground }]}>
-            This information will be printed on your digital card and verified at check-in.
+            This information will appear on your digital card and be checked at check-in.
           </Text>
 
           <View style={styles.fieldGroup}>
@@ -262,6 +305,8 @@ export default function MemberJoinScreen() {
                 </View>
               </View>
               <TouchableOpacity
+                accessibilityLabel="Upload passport photo"
+                accessibilityRole="button"
                 style={[styles.photoPickerBtn, { backgroundColor: photoUri ? colors.primary + '12' : colors.secondary, borderColor: photoUri ? colors.primary : colors.border }]}
                 onPress={handlePickPhoto}
               >
@@ -285,7 +330,7 @@ export default function MemberJoinScreen() {
             <View style={{ backgroundColor: colors.primary + '14', padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.primary + '33', marginBottom: 12 }}>
               <Text style={{ fontSize: 12, fontFamily: 'Inter_700Bold', color: colors.primary }}>🤖 Auto-Generated Member ID</Text>
               <Text style={{ fontSize: 11, fontFamily: 'Inter_400Regular', color: colors.foreground, marginTop: 2 }}>
-                Your official Member ID / Pass Number will be automatically assigned upon pass issuance.
+                Your Member ID / Pass Number will be assigned by the organization when your pass is issued.
               </Text>
             </View>
           )}
@@ -334,6 +379,8 @@ export default function MemberJoinScreen() {
             style={[styles.claimBtn, { backgroundColor: primaryColor }]}
             onPress={handleJoinSubmit}
             disabled={isSubmitting}
+            accessibilityLabel="Claim digital pass"
+            accessibilityRole="button"
           >
             <Ionicons name="card-outline" size={20} color="#FFFFFF" />
             <Text style={styles.claimBtnText}>

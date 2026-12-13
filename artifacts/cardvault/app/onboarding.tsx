@@ -45,15 +45,15 @@ const SLIDES = [
   {
     key: '2',
     image: require('@/assets/images/onboarding2.jpg'),
-    title: 'Live verification,\nnot a screenshot',
-    subtitle: 'Generate a time-limited QR code guards scan in real time. No plastic required.',
+    title: 'Show your card,\nlive',
+    subtitle: 'Show a QR code that refreshes every 60 seconds at check-in. The venue confirms you against their member list.',
     gradient: ['#062E25', '#080C16'] as [string, string],
   },
   {
     key: '3',
     image: require('@/assets/images/onboarding3.jpg'),
-    title: 'Private & offline\nby default',
-    subtitle: 'Cards stay on your device. Nothing uploaded unless you choose to back up.',
+    title: 'Private\nby default',
+    subtitle: 'Cards are stored on your device and scanning happens on-device. Nothing is uploaded unless you choose an optional cloud feature.',
     gradient: ['#280F4A', '#080C16'] as [string, string],
   },
 ];
@@ -118,8 +118,16 @@ export default function OnboardingScreen() {
         const pinHash = await hashPin(entered);
         // Pause AppLock so the app doesn't immediately lock after enabling it on first run
         pauseAppLock(120000);
-        await updateProfile({ pinHash, appLockEnabled: true });
-        await completeOnboarding(name.trim(), '');
+        // ONE profile write carrying name + onboarding + PIN together.
+        // (Previously updateProfile() then completeOnboarding() each spread
+        // the same stale profile, so the second write silently wiped the PIN.)
+        await updateProfile({
+          displayName: name.trim(),
+          email: '',
+          hasCompletedOnboarding: true,
+          pinHash,
+          appLockEnabled: true,
+        });
         router.replace('/(tabs)');
       } else {
         await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
@@ -192,6 +200,8 @@ export default function OnboardingScreen() {
             onPress={goNextSlide}
             activeOpacity={0.88}
             style={styles.primaryBtn}
+            accessibilityLabel={slideIndex === SLIDES.length - 1 ? 'Get started' : 'Continue'}
+            accessibilityRole="button"
           >
             <Text style={styles.primaryBtnText}>
               {slideIndex === SLIDES.length - 1 ? 'Get Started →' : 'Continue →'}
@@ -199,7 +209,12 @@ export default function OnboardingScreen() {
           </TouchableOpacity>
 
           {slideIndex < SLIDES.length - 1 && (
-            <TouchableOpacity onPress={handleSkipSlides} style={styles.skipBtn}>
+            <TouchableOpacity
+              onPress={handleSkipSlides}
+              style={styles.skipBtn}
+              accessibilityLabel="Skip introduction"
+              accessibilityRole="button"
+            >
               <Text style={styles.skipText}>Skip</Text>
             </TouchableOpacity>
           )}
@@ -242,6 +257,7 @@ export default function OnboardingScreen() {
             autoFocus
             autoCapitalize="words"
             returnKeyType="done"
+            accessibilityLabel="Your first name"
             onSubmitEditing={handleNameNext}
             maxLength={30}
           />
@@ -254,6 +270,8 @@ export default function OnboardingScreen() {
             onPress={handleNameNext}
             activeOpacity={0.88}
             style={[styles.primaryBtn, { marginTop: 20 }]}
+            accessibilityLabel="Continue to PIN setup"
+            accessibilityRole="button"
           >
             <Text style={styles.primaryBtnText}>Continue →</Text>
           </TouchableOpacity>
@@ -285,7 +303,14 @@ export default function OnboardingScreen() {
         onComplete={handlePinEntry}
       />
 
-      <TouchableOpacity onPress={handleSkipPin} style={[styles.skipBtn, { marginTop: 8 }]}>
+      {pinError ? <Text style={styles.errorText}>{pinError}</Text> : null}
+
+      <TouchableOpacity
+        onPress={handleSkipPin}
+        style={[styles.skipBtn, { marginTop: 8 }]}
+        accessibilityLabel="Skip PIN setup for now"
+        accessibilityRole="button"
+      >
         <Text style={styles.skipText}>Skip for now — I'll set this up later</Text>
       </TouchableOpacity>
     </Animated.View>

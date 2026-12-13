@@ -17,7 +17,6 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useCards } from '@/contexts/CardContext';
-import { useProfile } from '@/contexts/ProfileContext';
 import { useColors } from '@/hooks/useColors';
 import type { Card } from '@/types/card';
 import { decryptCards, encryptCards } from '@/lib/backup';
@@ -27,153 +26,68 @@ interface Props {
   onClose: () => void;
 }
 
+const MIN_BACKUP_PASSWORD_LENGTH = 8;
+
+/**
+ * Backup honesty rules (audit 2026-12-13):
+ * - Cloud sync is DISABLED: the old flow encrypted with the user's email as
+ *   the password and restored by email alone, so anyone who knew an email
+ *   could pull the vault. It stays off until authenticated cloud backup
+ *   exists. Do not re-enable email-as-password.
+ * - File export is password-encrypted with a user-chosen password
+ *   (>= 8 characters) via lib/backup. It is never plaintext labelled
+ *   "encrypted", and we do not claim a specific AES key size: the current
+ *   CryptoJS passphrase KDF is weak, so copy says "password-encrypted".
+ * - Restore of an encrypted backup requires that password. Legacy plaintext
+ *   backups can still be imported, with an explicit warning.
+ */
 export function VaultBackupModal({ visible, onClose }: Props) {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const { cards, importCards } = useCards();
-  const { profile } = useProfile();
 
-  const [activeTab, setActiveTab] = useState<'cloud' | 'export' | 'restore'>('cloud');
-  const [userEmail, setUserEmail] = useState(profile.email || '');
+  const [activeTab, setActiveTab] = useState<'cloud' | 'export' | 'restore'>('export');
+  const [exportPassword, setExportPassword] = useState('');
+  const [exportPasswordConfirm, setExportPasswordConfirm] = useState('');
+  const [restorePassword, setRestorePassword] = useState('');
   const [importJsonText, setImportJsonText] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
-  const [lastSyncedTime, setLastSyncedTime] = useState<string | null>(null);
 
-  const topPad = Platform.OS === 'web' ? 67 : insets.top;
   const bottomPad = Platform.OS === 'web' ? 34 : Math.max(insets.bottom, 20);
 
-  // Cloud Vault Sync Handler (AES Encrypted)
-  const handleCloudSync = async () => {
-    if (!userEmail.trim()) {
-      Alert.alert('Email Required', 'Please enter your registered email address to enable Cloud Vault Sync.');
-      return;
-    }
-    if (cards.length === 0) {
-      Alert.alert('Empty Vault', 'You currently have no cards saved to sync.');
-      return;
-    }
-
-    setIsProcessing(true);
-    try {
-      let apiBase = process.env.EXPO_PUBLIC_DOMAIN || '';
-      if (apiBase) {
-        if (!apiBase.startsWith('http://') && !apiBase.startsWith('https://')) apiBase = `https://${apiBase}`;
-      } else {
-        apiBase = Platform.OS === 'android' ? 'http://10.0.2.2:8080' : 'http://localhost:8080';
-      }
-
-      const encryptedData = await encryptCards(cards, userEmail.trim().toLowerCase());
-
-      const backupPayload = {
-        app: 'nascard',
-        version: '2.5.0',
-        exportedAt: new Date().toISOString(),
-        user: profile.displayName || userEmail,
-        totalCards: cards.length,
-        encrypted: true,
-        data: encryptedData,
-      };
-
-      const res = await fetch(`${apiBase}/api/vault/sync`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: userEmail.trim(), vaultData: backupPayload, totalCards: cards.length }),
-      });
-
-      if (res.ok) {
-        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        Alert.alert(
-          'Cloud Sync Complete! ☁️',
-          `Successfully encrypted and backed up ${cards.length} cards to Cloud Vault for ${userEmail.trim()}.\n\nIf you lose or swap phones, entering this email on your new device restores all cards instantly!`,
-        );
-      } else {
-        Alert.alert('Sync Warning', 'Vault backed up locally. Cloud sync endpoint will retry automatically when online.');
-      }
-    } catch (e) {
-      console.warn('Cloud sync error:', e);
-      Alert.alert('Saved Locally', 'Your cards are 100% saved locally on this device.');
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
-  // Cloud Vault Restore Handler (Device Swap Protection)
-  const handleCloudRestore = async () => {
-    if (!userEmail.trim()) {
-      Alert.alert('Email Required', 'Please enter your registered email address to find your Cloud Vault backup.');
-      return;
-    }
-
-    setIsProcessing(true);
-    try {
-      let apiBase = process.env.EXPO_PUBLIC_DOMAIN || '';
-      if (apiBase) {
-        if (!apiBase.startsWith('http://') && !apiBase.startsWith('https://')) apiBase = `https://${apiBase}`;
-      } else {
-        apiBase = Platform.OS === 'android' ? 'http://10.0.2.2:8080' : 'http://localhost:8080';
-      }
-
-      const res = await fetch(`${apiBase}/api/vault/restore?email=${encodeURIComponent(userEmail.trim())}`);
-      const data = await res.json();
-
-      if (data && data.found && data.vaultData) {
-        let incomingCards: Card[] = [];
-        if (data.vaultData.encrypted && data.vaultData.data) {
-          try {
-            incomingCards = await decryptCards(data.vaultData.data, userEmail.trim().toLowerCase());
-          } catch {
-            incomingCards = data.vaultData.cards || [];
-          }
-        } else {
-          incomingCards = data.vaultData.cards || [];
-        }
-
-        if (incomingCards.length > 0) {
-          await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-          await importCards(incomingCards, 'merge');
-          Alert.alert(
-            'Cloud Restore Success! 🎉',
-            `Restored ${incomingCards.length} 3D cards from your Cloud Vault for ${userEmail.trim()}.`,
-          );
-          onClose();
-          return;
-        }
-      }
-
-      Alert.alert(
-        'Cloud Vault Not Found',
-        `No cloud backup snapshot was found for ${userEmail.trim()}.\n\nMake sure you tapped "Sync Vault to Cloud" on your previous device first, or use file export.`,
-      );
-    } catch (e) {
-      console.warn('Cloud restore error:', e);
-      Alert.alert('Connection Error', 'Could not reach cloud backup server. You can also paste your file backup JSON below.');
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
-  // Generate Encrypted Vault Backup Payload
+  // Password-encrypted file export. The password never leaves the device.
   const handleExportBackup = async () => {
     if (cards.length === 0) {
       Alert.alert('Empty Vault', 'You currently have no cards saved to back up.');
       return;
     }
+    if (exportPassword.length < MIN_BACKUP_PASSWORD_LENGTH) {
+      Alert.alert(
+        'Password Too Short',
+        `Choose a backup password of at least ${MIN_BACKUP_PASSWORD_LENGTH} characters. You will need it to restore — we cannot recover it for you.`,
+      );
+      return;
+    }
+    if (exportPassword !== exportPasswordConfirm) {
+      Alert.alert('Passwords Do Not Match', 'Re-enter the same backup password in both fields.');
+      return;
+    }
 
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-
-    const backupPayload = {
-      app: 'nascard',
-      version: '2.5.0',
-      exportedAt: new Date().toISOString(),
-      user: profile.displayName || profile.email || 'Wallet User',
-      totalCards: cards.length,
-      cards: cards,
-    };
-
-    const jsonString = JSON.stringify(backupPayload, null, 2);
-    const fileName = `nascard_vault_backup_${new Date().toISOString().slice(0, 10)}.nascard`;
-
+    setIsProcessing(true);
     try {
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      const encryptedData = await encryptCards(cards, exportPassword);
+      const backupPayload = {
+        app: 'nascard',
+        format: 'password-encrypted-v1',
+        exportedAt: new Date().toISOString(),
+        totalCards: cards.length,
+        encrypted: true,
+        data: encryptedData,
+      };
+      const jsonString = JSON.stringify(backupPayload, null, 2);
+      const fileName = `nascard_vault_backup_${new Date().toISOString().slice(0, 10)}.nascard`;
+
       if (Platform.OS === 'web') {
         const element = document.createElement('a');
         const file = new Blob([jsonString], { type: 'application/json' });
@@ -182,60 +96,101 @@ export function VaultBackupModal({ visible, onClose }: Props) {
         document.body.appendChild(element);
         element.click();
         document.body.removeChild(element);
-        Alert.alert('Backup Exported 🎉', `Saved ${cards.length} cards to ${fileName}.`);
+        Alert.alert('Backup Exported', `Saved ${cards.length} cards to ${fileName}. Keep your backup password safe.`);
       } else {
         await Share.share({
-          title: `nascard Encrypted Vault Backup (${cards.length} Cards)`,
+          title: `nascard password-encrypted backup (${cards.length} cards)`,
           message: jsonString,
         });
       }
+      setExportPassword('');
+      setExportPasswordConfirm('');
     } catch (e) {
       console.warn('Backup export error:', e);
-      Alert.alert('Export Failed', 'Unable to generate share file. Please try again.');
+      Alert.alert('Export Failed', 'Unable to create the backup. Please try again.');
+    } finally {
+      setIsProcessing(false);
     }
   };
 
-  // Restore Cards from Backup JSON Text or File
+  const doImport = async (incomingCards: Card[], mode: 'merge' | 'replace') => {
+    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    await importCards(incomingCards, mode);
+    Alert.alert('Vault Restored', `Restored ${incomingCards.length} cards into your nascard wallet.`);
+    setImportJsonText('');
+    setRestorePassword('');
+    onClose();
+  };
+
+  // Restore from a pasted backup. Encrypted backups need their password.
   const handleRestoreBackup = async (mode: 'merge' | 'replace') => {
     if (!importJsonText.trim()) {
-      Alert.alert('Missing Backup Data', 'Please paste your .nascard JSON backup payload below.');
+      Alert.alert('Missing Backup Data', 'Paste your .nascard backup below first.');
       return;
     }
 
     setIsProcessing(true);
     try {
       const parsed = JSON.parse(importJsonText.trim());
-      const incomingCards: Card[] = Array.isArray(parsed) ? parsed : parsed.cards || [];
 
-      if (!Array.isArray(incomingCards) || incomingCards.length === 0) {
-        Alert.alert('Invalid Backup File', 'No valid card records were found in this backup data.');
-        setIsProcessing(false);
+      if (parsed && parsed.encrypted && typeof parsed.data === 'string') {
+        if (!restorePassword) {
+          Alert.alert(
+            'Backup Password Required',
+            'This backup is password-encrypted. Enter the password you chose when you exported it.',
+          );
+          return;
+        }
+        let incomingCards: Card[];
+        try {
+          incomingCards = await decryptCards(parsed.data, restorePassword);
+        } catch {
+          Alert.alert('Could Not Decrypt', 'Wrong backup password, or the backup data is damaged.');
+          return;
+        }
+        if (!Array.isArray(incomingCards) || incomingCards.length === 0) {
+          Alert.alert('Invalid Backup File', 'No valid card records were found in this backup.');
+          return;
+        }
+        await doImport(incomingCards, mode);
         return;
       }
 
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      await importCards(incomingCards, mode);
-
+      // Legacy plaintext backup (pre-fix exports were not encrypted).
+      const incomingCards: Card[] = Array.isArray(parsed) ? parsed : parsed?.cards || [];
+      if (!Array.isArray(incomingCards) || incomingCards.length === 0) {
+        Alert.alert('Invalid Backup File', 'No valid card records were found in this backup data.');
+        return;
+      }
       Alert.alert(
-        'Vault Restored! 🎉',
-        `Successfully restored ${incomingCards.length} cards into your nascard 3D wallet.`,
+        'Unencrypted Backup',
+        'This is an old backup that was NOT encrypted — anyone with the file can read it. Import it now, then export a new password-encrypted backup and delete the old file.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Import Anyway', onPress: () => doImport(incomingCards, mode) },
+        ],
       );
-      setImportJsonText('');
-      onClose();
     } catch {
-      Alert.alert('Invalid Format', 'Could not parse backup data. Make sure you pasted a valid .nascard backup code.');
+      Alert.alert('Invalid Format', 'Could not parse backup data. Make sure you pasted a valid .nascard backup.');
     } finally {
       setIsProcessing(false);
     }
   };
 
+  const passwordInputStyle = {
+    height: 48,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    fontSize: 14,
+    fontFamily: 'Inter_500Medium' as const,
+    color: colors.foreground,
+    backgroundColor: colors.background,
+    borderColor: colors.border,
+  };
+
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="slide"
-      onRequestClose={onClose}
-    >
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={styles.backdrop}
@@ -248,200 +203,187 @@ export function VaultBackupModal({ visible, onClose }: Props) {
         >
           {/* Header */}
           <View style={styles.header}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
               <LinearGradient
                 colors={['#10B981', '#047857']}
                 style={styles.headerIconBadge}
                 start={{ x: 0, y: 0 }}
                 end={{ x: 1, y: 1 }}
               >
-                <Ionicons name="cloud-upload-outline" size={20} color="#FFFFFF" />
+                <Ionicons name="shield-checkmark-outline" size={20} color="#FFFFFF" />
               </LinearGradient>
-              <View>
+              <View style={{ flex: 1 }}>
                 <Text style={[styles.title, { color: colors.foreground }]}>Vault Backup & Restore</Text>
                 <Text style={[styles.subtitle, { color: colors.mutedForeground }]}>
-                  Encrypt & transfer your 3D cards safely
+                  Password-encrypted file backup you control
                 </Text>
               </View>
             </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+            <TouchableOpacity
+              onPress={onClose}
+              style={styles.closeBtn}
+              accessibilityLabel="Close backup and restore"
+              accessibilityRole="button"
+            >
               <Ionicons name="close" size={22} color={colors.mutedForeground} />
             </TouchableOpacity>
           </View>
 
           {/* Tab Switcher */}
           <View style={[styles.tabRow, { backgroundColor: colors.background, borderColor: colors.border }]}>
-            <TouchableOpacity
-              style={[styles.tabBtn, activeTab === 'cloud' && { backgroundColor: colors.card }]}
-              onPress={() => setActiveTab('cloud')}
-            >
-              <Ionicons name="cloud-done-outline" size={15} color={activeTab === 'cloud' ? colors.primary : colors.mutedForeground} />
-              <Text style={[styles.tabBtnText, { color: activeTab === 'cloud' ? colors.foreground : colors.mutedForeground }]}>
-                Cloud Sync
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.tabBtn, activeTab === 'export' && { backgroundColor: colors.card }]}
-              onPress={() => setActiveTab('export')}
-            >
-              <Ionicons name="download-outline" size={15} color={activeTab === 'export' ? colors.primary : colors.mutedForeground} />
-              <Text style={[styles.tabBtnText, { color: activeTab === 'export' ? colors.foreground : colors.mutedForeground }]}>
-                File Export
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.tabBtn, activeTab === 'restore' && { backgroundColor: colors.card }]}
-              onPress={() => setActiveTab('restore')}
-            >
-              <Ionicons name="cloud-download-outline" size={15} color={activeTab === 'restore' ? colors.primary : colors.mutedForeground} />
-              <Text style={[styles.tabBtnText, { color: activeTab === 'restore' ? colors.foreground : colors.mutedForeground }]}>
-                File Import
-              </Text>
-            </TouchableOpacity>
+            {(
+              [
+                { key: 'export', label: 'File Export', icon: 'download-outline' },
+                { key: 'restore', label: 'File Import', icon: 'cloud-download-outline' },
+                { key: 'cloud', label: 'Cloud Sync', icon: 'cloud-outline' },
+              ] as const
+            ).map((tab) => (
+              <TouchableOpacity
+                key={tab.key}
+                style={[styles.tabBtn, activeTab === tab.key && { backgroundColor: colors.card }]}
+                onPress={() => setActiveTab(tab.key)}
+                accessibilityLabel={`${tab.label} tab`}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: activeTab === tab.key }}
+              >
+                <Ionicons
+                  name={tab.icon}
+                  size={15}
+                  color={activeTab === tab.key ? colors.primary : colors.mutedForeground}
+                />
+                <Text
+                  style={[
+                    styles.tabBtnText,
+                    { color: activeTab === tab.key ? colors.foreground : colors.mutedForeground },
+                  ]}
+                >
+                  {tab.label}
+                </Text>
+              </TouchableOpacity>
+            ))}
           </View>
 
-          <ScrollView contentContainerStyle={{ gap: 16 }} showsVerticalScrollIndicator={false}>
+          <ScrollView contentContainerStyle={{ gap: 16 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
             {activeTab === 'cloud' ? (
               <View style={{ gap: 14 }}>
                 <View style={[styles.infoBanner, { backgroundColor: colors.background, borderColor: colors.border }]}>
-                  <Ionicons name="cloud" size={24} color={colors.primary} />
+                  <Ionicons name="cloud-offline-outline" size={24} color={colors.mutedForeground} />
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.infoBannerTitle, { color: colors.foreground }]}>
-                      Device Swap & Loss Protection
+                      Cloud sync is temporarily unavailable
                     </Text>
                     <Text style={[styles.infoBannerSub, { color: colors.mutedForeground }]}>
-                      Sync your encrypted cards to your account email so you can recover everything if you lose or switch phones.
+                      We turned cloud backup off while we rebuild it with proper account sign-in.
+                      Your cards stay on this device. Use File Export to make a password-encrypted
+                      backup you can keep in Drive, iCloud or Files, and File Import to restore it
+                      on a new phone.
+                    </Text>
+                  </View>
+                </View>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: colors.primary }]}
+                  onPress={() => setActiveTab('export')}
+                  accessibilityLabel="Go to file export"
+                  accessibilityRole="button"
+                  activeOpacity={0.85}
+                >
+                  <Ionicons name="download-outline" size={16} color="#FFFFFF" />
+                  <Text style={styles.actionBtnText}>Export a Backup File Instead</Text>
+                </TouchableOpacity>
+              </View>
+            ) : activeTab === 'export' ? (
+              <View style={{ gap: 14 }}>
+                <View style={[styles.infoBanner, { backgroundColor: colors.background, borderColor: colors.border }]}>
+                  <Ionicons name="shield-checkmark" size={24} color="#10B981" />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.infoBannerTitle, { color: colors.foreground }]}>
+                      {cards.length} cards ready to back up
+                    </Text>
+                    <Text style={[styles.infoBannerSub, { color: colors.mutedForeground }]}>
+                      The backup file is encrypted with a password you choose. Without that
+                      password it cannot be opened — including by us — so keep it somewhere safe.
+                      Very large card photos may not transfer.
                     </Text>
                   </View>
                 </View>
 
-                {/* Last Cloud Synced Timestamp Badge */}
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    paddingHorizontal: 12,
-                    paddingVertical: 8,
-                    borderRadius: 10,
-                    backgroundColor: '#10B98118',
-                    borderWidth: 1,
-                    borderColor: '#10B98155',
-                  }}
-                >
-                  <Ionicons name="checkmark-circle" size={16} color="#10B981" />
-                  <Text style={{ fontSize: 12, fontFamily: 'Inter_600SemiBold', color: '#10B981' }}>
-                    {lastSyncedTime ? `Last Synced: ${lastSyncedTime}` : 'Cloud Snapshot: AES-256 Encrypted & Ready'}
+                <View style={{ gap: 6 }}>
+                  <Text style={[styles.sectionLabel, { color: colors.mutedForeground }]}>
+                    BACKUP PASSWORD (AT LEAST {MIN_BACKUP_PASSWORD_LENGTH} CHARACTERS)
                   </Text>
+                  <TextInput
+                    value={exportPassword}
+                    onChangeText={setExportPassword}
+                    placeholder="Choose a backup password"
+                    placeholderTextColor={colors.mutedForeground}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    accessibilityLabel="Backup password"
+                    style={passwordInputStyle}
+                  />
+                  <TextInput
+                    value={exportPasswordConfirm}
+                    onChangeText={setExportPasswordConfirm}
+                    placeholder="Re-enter the backup password"
+                    placeholderTextColor={colors.mutedForeground}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    accessibilityLabel="Confirm backup password"
+                    style={passwordInputStyle}
+                  />
                 </View>
 
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: '#10B981', opacity: isProcessing ? 0.7 : 1 }]}
+                  onPress={handleExportBackup}
+                  disabled={isProcessing}
+                  accessibilityLabel="Export password-encrypted backup file"
+                  accessibilityRole="button"
+                  activeOpacity={0.85}
+                >
+                  <Ionicons name="share-outline" size={18} color="#FFFFFF" />
+                  <Text style={styles.actionBtnText}>Export Encrypted Backup File</Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <View style={{ gap: 14 }}>
+                <Text style={[styles.sectionLabel, { color: colors.mutedForeground }]}>PASTE BACKUP:</Text>
+                <TextInput
+                  value={importJsonText}
+                  onChangeText={setImportJsonText}
+                  placeholder="Paste your .nascard backup here..."
+                  placeholderTextColor={colors.mutedForeground}
+                  multiline
+                  numberOfLines={5}
+                  accessibilityLabel="Paste backup data"
+                  style={[
+                    styles.jsonInput,
+                    { color: colors.foreground, backgroundColor: colors.background, borderColor: colors.border },
+                  ]}
+                />
                 <View style={{ gap: 6 }}>
-                  <Text style={[styles.sectionLabel, { color: colors.mutedForeground }]}>REGISTERED ACCOUNT EMAIL</Text>
+                  <Text style={[styles.sectionLabel, { color: colors.mutedForeground }]}>
+                    BACKUP PASSWORD (FOR ENCRYPTED BACKUPS)
+                  </Text>
                   <TextInput
-                    value={userEmail}
-                    onChangeText={setUserEmail}
-                    placeholder="Enter your email (e.g. alex@gmail.com)"
+                    value={restorePassword}
+                    onChangeText={setRestorePassword}
+                    placeholder="Password you chose when exporting"
                     placeholderTextColor={colors.mutedForeground}
-                    keyboardType="email-address"
+                    secureTextEntry
                     autoCapitalize="none"
-                    style={{
-                      height: 48,
-                      borderRadius: 12,
-                      borderWidth: 1,
-                      paddingHorizontal: 14,
-                      fontSize: 14,
-                      fontFamily: 'Inter_500Medium',
-                      color: colors.foreground,
-                      backgroundColor: colors.background,
-                      borderColor: colors.border,
-                    }}
+                    accessibilityLabel="Backup password for restore"
+                    style={passwordInputStyle}
                   />
                 </View>
 
                 <View style={{ flexDirection: 'row', gap: 10 }}>
                   <TouchableOpacity
                     style={[styles.actionBtn, { flex: 1, backgroundColor: colors.primary }]}
-                    onPress={handleCloudSync}
-                    disabled={isProcessing}
-                    activeOpacity={0.85}
-                  >
-                    <Ionicons name="cloud-upload-outline" size={16} color="#FFFFFF" />
-                    <Text style={styles.actionBtnText}>Sync to Cloud</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[styles.actionBtn, { flex: 1, backgroundColor: '#10B981' }]}
-                    onPress={handleCloudRestore}
-                    disabled={isProcessing}
-                    activeOpacity={0.85}
-                  >
-                    <Ionicons name="cloud-download-outline" size={16} color="#FFFFFF" />
-                    <Text style={styles.actionBtnText}>Cloud Restore</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            ) : activeTab === 'export' ? (
-              <View style={{ gap: 14 }}>
-                {/* Stats Card */}
-                <View style={[styles.infoBanner, { backgroundColor: colors.background, borderColor: colors.border }]}>
-                  <Ionicons name="shield-checkmark" size={24} color="#10B981" />
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.infoBannerTitle, { color: colors.foreground }]}>
-                      {cards.length} Encrypted Cards Ready
-                    </Text>
-                    <Text style={[styles.infoBannerSub, { color: colors.mutedForeground }]}>
-                      Export a full `.nascard` vault snapshot to Google Drive, iCloud, Files, or WhatsApp.
-                    </Text>
-                  </View>
-                </View>
-
-                {/* Benefits */}
-                <View style={{ gap: 8 }}>
-                  <Text style={[styles.sectionLabel, { color: colors.mutedForeground }]}>BACKUP INCLUDES:</Text>
-                  {[
-                    '✓ All 3D card photos (Front & Back)',
-                    '✓ Barcode & QR codes data',
-                    '✓ ID numbers, expiry dates & notes',
-                    '✓ Organization memberships & custom pass schema',
-                  ].map((item, idx) => (
-                    <Text key={idx} style={{ fontSize: 13, fontFamily: 'Inter_500Medium', color: colors.foreground }}>
-                      {item}
-                    </Text>
-                  ))}
-                </View>
-
-                <TouchableOpacity
-                  style={[styles.actionBtn, { backgroundColor: '#10B981' }]}
-                  onPress={handleExportBackup}
-                  activeOpacity={0.85}
-                >
-                  <Ionicons name="share-outline" size={18} color="#FFFFFF" />
-                  <Text style={styles.actionBtnText}>Export .nascard Backup File</Text>
-                </TouchableOpacity>
-              </View>
-            ) : (
-              <View style={{ gap: 14 }}>
-                <Text style={[styles.sectionLabel, { color: colors.mutedForeground }]}>PASTE BACKUP CODE / JSON:</Text>
-                <TextInput
-                  value={importJsonText}
-                  onChangeText={setImportJsonText}
-                  placeholder="Paste your .nascard backup JSON payload here..."
-                  placeholderTextColor={colors.mutedForeground}
-                  multiline
-                  numberOfLines={5}
-                  style={[
-                    styles.jsonInput,
-                    { color: colors.foreground, backgroundColor: colors.background, borderColor: colors.border },
-                  ]}
-                />
-
-                <View style={{ flexDirection: 'row', gap: 10 }}>
-                  <TouchableOpacity
-                    style={[styles.actionBtn, { flex: 1, backgroundColor: colors.primary }]}
                     onPress={() => handleRestoreBackup('merge')}
                     disabled={isProcessing}
+                    accessibilityLabel="Merge backup cards into vault"
+                    accessibilityRole="button"
                     activeOpacity={0.85}
                   >
                     <Text style={styles.actionBtnText}>Merge Cards</Text>
@@ -451,6 +393,8 @@ export function VaultBackupModal({ visible, onClose }: Props) {
                     style={[styles.actionBtn, { flex: 1, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }]}
                     onPress={() => handleRestoreBackup('replace')}
                     disabled={isProcessing}
+                    accessibilityLabel="Replace vault with backup cards"
+                    accessibilityRole="button"
                     activeOpacity={0.85}
                   >
                     <Text style={[styles.actionBtnText, { color: colors.foreground }]}>Replace Vault</Text>
@@ -501,7 +445,10 @@ const styles = StyleSheet.create({
     fontFamily: 'Inter_400Regular',
   },
   closeBtn: {
-    padding: 4,
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   tabRow: {
     flexDirection: 'row',

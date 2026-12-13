@@ -11,6 +11,7 @@ import {
   KeyboardAvoidingView,
   Modal,
   Platform,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -90,7 +91,7 @@ export default function StaffScannerScreen() {
       );
     } catch {
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      setVerificationResult({ valid: false, reason: 'ERROR', message: 'Verification failed. Check connection.' });
+      setVerificationResult({ valid: false, reason: 'ERROR', message: 'Verification failed. Do not grant access; check the connection and try again.' });
     } finally {
       setIsVerifying(false);
     }
@@ -139,7 +140,7 @@ export default function StaffScannerScreen() {
         <View style={[StyleSheet.absoluteFillObject, styles.webFallback]}>
           <Ionicons name="scan-outline" size={72} color="#1E3A5F" />
           <Text style={styles.webFallbackText}>Gate Scanner Ready</Text>
-          <Text style={styles.webFallbackSub}>Point camera at member's dynamic QR code{`\n`}or enter code manually below.</Text>
+          <Text style={styles.webFallbackSub}>Point camera at the member's QR code{`\n`}or enter the code manually below. Verification needs a connection.</Text>
         </View>
       )}
 
@@ -149,7 +150,7 @@ export default function StaffScannerScreen() {
 
       {/* Header */}
       <View style={[styles.headerOverlay, { paddingTop: topPad + 6 }]}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.closeBtn} hitSlop={12}>
+        <TouchableOpacity onPress={() => router.back()} style={styles.closeBtn} hitSlop={12} accessibilityLabel="Close scanner" accessibilityRole="button">
           <Ionicons name="chevron-back-circle" size={34} color="#FFFFFF" />
         </TouchableOpacity>
         <View style={styles.headerTitleBox}>
@@ -180,14 +181,14 @@ export default function StaffScannerScreen() {
           )}
         </View>
         <Text style={styles.viewfinderHint}>
-          {isVerifying ? 'Checking member credentials…' : 'Align QR code within frame'}
+          {isVerifying ? 'Checking with the server… this can take up to a minute' : 'Align QR code within frame'}
         </Text>
       </View>
 
       {/* Footer Manual Entry */}
       <View style={[styles.footerOverlay, { paddingBottom: insets.bottom + 16 }]}>
         {!permission?.granted && Platform.OS !== 'web' ? (
-          <TouchableOpacity style={styles.permBtn} onPress={requestPermission}>
+          <TouchableOpacity style={styles.permBtn} onPress={requestPermission} accessibilityLabel="Allow camera access" accessibilityRole="button">
             <Ionicons name="camera" size={18} color="#000000" />
             <Text style={styles.permBtnText}>Allow Camera Access</Text>
           </TouchableOpacity>
@@ -196,6 +197,7 @@ export default function StaffScannerScreen() {
           <TextInput
             style={styles.manualInput}
             placeholder="Or enter Member Code / Token…"
+            accessibilityLabel="Member code or token"
             placeholderTextColor="#64748B"
             value={manualCode}
             onChangeText={setManualCode}
@@ -205,6 +207,8 @@ export default function StaffScannerScreen() {
             onSubmitEditing={handleManualVerify}
           />
           <TouchableOpacity
+            accessibilityLabel="Verify entered code"
+            accessibilityRole="button"
             style={[styles.verifyBtn, isVerifying && { opacity: 0.6 }]}
             onPress={handleManualVerify}
             disabled={isVerifying}
@@ -218,7 +222,8 @@ export default function StaffScannerScreen() {
       {/* Verification Result Modal */}
       <Modal visible={!!verificationResult} transparent animationType="none">
         <View style={styles.modalOverlay}>
-          <Animated.View style={{ transform: [{ scale: resultScale }], opacity: resultOpacity, width: '100%', maxWidth: 400 }}>
+          <Animated.View style={{ transform: [{ scale: resultScale }], opacity: resultOpacity, width: '100%', maxWidth: 400, maxHeight: '92%' }}>
+            <ScrollView showsVerticalScrollIndicator={false}>
             <LinearGradient colors={[bgTop, bgBot]} style={styles.resultCard} start={{ x: 0, y: 0 }} end={{ x: 0.3, y: 1 }}>
               {/* Result header */}
               <View style={styles.resultHeader}>
@@ -277,11 +282,12 @@ export default function StaffScannerScreen() {
                 </View>
               )}
 
-              <TouchableOpacity style={styles.nextScanBtn} onPress={handleResetScan}>
+              <TouchableOpacity style={styles.nextScanBtn} onPress={handleResetScan} accessibilityLabel="Scan next member" accessibilityRole="button">
                 <Ionicons name="scan" size={18} color="#0F172A" />
                 <Text style={styles.nextScanBtnText}>Scan Next Member</Text>
               </TouchableOpacity>
             </LinearGradient>
+            </ScrollView>
           </Animated.View>
         </View>
       </Modal>

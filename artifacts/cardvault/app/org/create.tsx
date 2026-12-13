@@ -171,12 +171,16 @@ export default function CreateOrgScreen() {
     setIsSubmitting(true);
     try {
       const feeNum = parseFloat(membershipFee) || 0;
+      // Manager PIN chosen here (never a shared default). It is stored on
+      // this device and shown once below so the manager can save it.
+      const managerPin = String(Math.floor(100000 + Math.random() * 900000));
       const created = await createOrg({
         name: name.trim(),
         category,
         description: description.trim(),
         managerName: adminName.trim() || 'Admin User',
         managerEmail: adminEmail.trim(),
+        managerPin,
         logoUri: logoUri || undefined,
         primaryColor: selectedTheme.primary,
         secondaryColor: selectedTheme.secondary,
@@ -184,7 +188,9 @@ export default function CreateOrgScreen() {
         customFields,
         requirePhoto,
         idGenerationMode,
-        tier: orgTier,
+        // Always created on Starter; a paid tier activates only after a
+        // verified payment for that tier (see below).
+        tier: 'starter',
         billingCycle: planBillingCycle,
         membershipFee: feeNum,
         membershipFeeInterval: feeNum === 0 ? 'free' : (feeInterval as any),
@@ -193,90 +199,106 @@ export default function CreateOrgScreen() {
         currency: orgCountry === 'NG' ? 'NGN' : orgCountry === 'US' ? 'USD' : orgCountry === 'GB' ? 'GBP' : 'GHS',
       });
 
+      const pinNotice = `\n\nManager PIN: ${managerPin}\nSave this PIN now — you need it for payouts and manager actions. It will not be shown again.`;
+
       if (orgTier !== 'starter') {
+        // Server price table: Pro GH₵149/mo or GH₵1,430/yr;
+        // Enterprise GH₵499/mo or GH₵4,790/yr.
         const amount = orgTier === 'pro'
           ? (planBillingCycle === 'yearly' ? 1430 : 149)
           : (planBillingCycle === 'yearly' ? 4790 : 499);
 
         let checkoutData: any = null;
+        let checkoutError = '';
         try {
-          const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
-          const checkoutRes = await fetch(`${apiBase}/api/paystack/org-checkout`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email: adminEmail.trim(),
-              orgId: created.id,
-              tier: orgTier,
-              billingCycle: planBillingCycle,
-              amount,
-            }),
-          });
-          if (checkoutRes.ok) {
-            checkoutData = await checkoutRes.json();
-          }
-        } catch (e) {
-          console.warn('[PAYSTACK ORG CHECKOUT ERROR]:', e);
-        }
-
-        // Fallback to pro-checkout endpoint if org-checkout endpoint returned no URL
-        if (!checkoutData?.authorizationUrl) {
+          const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 60000);
           try {
-            const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
-            const fallbackRes = await fetch(`${apiBase}/api/paystack/pro-checkout`, {
+            const checkoutRes = await fetch(`${apiBase}/api/paystack/org-checkout`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
               body: JSON.stringify({
                 email: adminEmail.trim(),
+                orgId: created.id,
+                tier: orgTier,
+                billingCycle: planBillingCycle,
                 amount,
               }),
             });
-            const fallbackText = await fallbackRes.text();
-            try {
-              const parsed = JSON.parse(fallbackText);
-              if (parsed?.authorizationUrl) {
-                checkoutData = parsed;
-              }
-            } catch {}
-          } catch (fbErr) {
-            console.warn('[PAYSTACK FALLBACK CHECKOUT ERROR]:', fbErr);
+            checkoutData = await checkoutRes.json().catch(() => null);
+            if (!checkoutRes.ok) {
+              checkoutError = checkoutData?.error || 'Checkout could not be started.';
+              checkoutData = null;
+            }
+          } finally {
+            clearTimeout(timer);
           }
+        } catch {
+          checkoutError = 'Could not reach the payment server (it can take up to a minute to wake up).';
         }
 
-        const finalRef = checkoutData?.reference || `nascard_plan_${orgTier}_${created.id}_${Date.now()}`;
-        const finalAuthUrl = checkoutData?.authorizationUrl || '';
+        if (!checkoutData?.authorizationUrl || !checkoutData?.reference) {
+          // Org exists on Starter; the paid plan is NOT active. Say so.
+          Alert.alert(
+            'Organization Created on Starter',
+            `${created.name} is live on the free Starter plan. The ${orgTier} plan was not activated because payment did not start${checkoutError ? `: ${checkoutError}` : '.'} You can upgrade later from the manager dashboard — you have not been charged.${pinNotice}`,
+            [
+              {
+                text: 'Open Manager Dashboard',
+                onPress: () => router.replace(`/org/manage/${created.id}` as any),
+              },
+            ],
+          );
+          return;
+        }
 
-        setIsSubmitting(false);
-        router.push({
-          pathname: '/org/payment',
-          params: {
-            orgId: `org_plan_${created.id}`,
-            orgTier,
-            authorizationUrl: finalAuthUrl,
-            reference: finalRef,
-            memberName: `${name.trim()} (${orgTier.toUpperCase()} Plan)`,
-            memberEmail: adminEmail.trim(),
-          },
-        });
+        Alert.alert(
+          'Organization Created',
+          `${created.name} is live on Starter. Continue to payment to activate the ${orgTier} plan.${pinNotice}`,
+          [
+            {
+              text: 'Continue to Payment',
+              onPress: () =>
+                router.push({
+                  pathname: '/org/payment',
+                  params: {
+                    orgId: `org_plan_${created.id}`,
+                    orgTier,
+                    billingCycle: planBillingCycle,
+                    authorizationUrl: checkoutData.authorizationUrl,
+                    reference: checkoutData.reference,
+                    memberName: `${name.trim()} (${orgTier.toUpperCase()} Plan)`,
+                    memberEmail: adminEmail.trim(),
+                  },
+                } as any),
+            },
+            {
+              text: 'Pay Later',
+              style: 'cancel',
+              onPress: () => router.replace(`/org/manage/${created.id}` as any),
+            },
+          ],
+        );
         return;
       }
 
       Alert.alert(
         '🎉 Organization Launched!',
-        `Your Pass Creator Studio is live!\n\nInvite Code: ${created.inviteCode}`,
+        `Your Pass Creator Studio is live on the Starter plan!\n\nInvite Code: ${created.inviteCode}${pinNotice}`,
         [
           {
             text: 'Open Manager Dashboard',
             onPress: () => router.replace(`/org/manage/${created.id}` as any),
           },
-        ]
+        ],
       );
-      router.replace(`/org/manage/${created.id}` as any);
     } catch (err: any) {
-      console.error('💳 [LAUNCH ORG ERROR]:', err);
       Alert.alert(
-        'Launch Notice',
-        err?.message || 'Network check notice: Your organization pass studio was created in your local wallet.',
+        'Organization Not Launched',
+        err?.message ||
+          'The organization could not be created, so nothing was launched. Check your connection and try again.',
       );
     } finally {
       setIsSubmitting(false);
@@ -290,7 +312,7 @@ export default function CreateOrgScreen() {
     >
       {/* Header Bar */}
       <View style={[styles.header, { paddingTop: topPad + 8, borderBottomColor: colors.border }]}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.closeBtn}>
+        <TouchableOpacity onPress={() => router.back()} style={styles.closeBtn} accessibilityLabel="Close create organization" accessibilityRole="button">
           <Ionicons name="close" size={22} color={colors.foreground} />
         </TouchableOpacity>
         <Text style={[styles.headerTitle, { color: colors.foreground }]}>Member Card Studio</Text>
@@ -745,6 +767,8 @@ export default function CreateOrgScreen() {
               {/* Starter Tier */}
               <TouchableOpacity
                 onPress={() => setOrgTier('starter')}
+                accessibilityLabel="Starter plan, free"
+                accessibilityRole="button"
                 style={[
                   styles.tierOption,
                   {
@@ -766,6 +790,8 @@ export default function CreateOrgScreen() {
               {/* Pro Studio Tier */}
               <TouchableOpacity
                 onPress={() => setOrgTier('pro')}
+                accessibilityLabel="Pro Studio plan, GH₵149 per month or GH₵1,430 per year"
+                accessibilityRole="button"
                 style={[
                   styles.tierOption,
                   {
@@ -789,6 +815,8 @@ export default function CreateOrgScreen() {
               {/* Enterprise Campus Tier */}
               <TouchableOpacity
                 onPress={() => setOrgTier('enterprise')}
+                accessibilityLabel="Enterprise Campus plan, GH₵499 per month or GH₵4,790 per year"
+                accessibilityRole="button"
                 style={[
                   styles.tierOption,
                   {
@@ -813,6 +841,8 @@ export default function CreateOrgScreen() {
             <TouchableOpacity
               style={[styles.launchBtn, { backgroundColor: colors.primary }]}
               onPress={handleLaunchOrg}
+              accessibilityLabel="Launch organization"
+              accessibilityRole="button"
               disabled={isSubmitting}
             >
               {isSubmitting ? (

@@ -56,10 +56,10 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
         setInviteCodeInput('');
         router.push(`/org/join/${org.id}` as any);
       } else {
-        setJoinError('Organization not found. Try "APEX2026" for a demo pass.');
+        setJoinError('Organization not found. Check the invite code from your organization and try again.');
       }
     } catch {
-      setJoinError('Connection error. Please check network.');
+      setJoinError('Connection error. The server can take up to a minute to wake up — please try again.');
     } finally {
       setIsJoining(false);
     }
@@ -82,6 +82,8 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
           {isTabScreen ? 'Pass Studio' : 'Organization Hub'}
         </Text>
         <TouchableOpacity
+          accessibilityLabel="Open check-in scanner"
+          accessibilityRole="button"
           onPress={() => router.push('/org/scan-verify' as any)}
           style={[styles.scannerNavBtn, { backgroundColor: colors.primary + '18' }]}
         >
@@ -94,6 +96,8 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
         <TouchableOpacity
           activeOpacity={0.88}
           onPress={() => setActiveTab('join')}
+          accessibilityLabel="Join a digital pass"
+          accessibilityRole="button"
           style={[
             styles.segmentBtn,
             activeTab === 'join' && { backgroundColor: colors.primary },
@@ -117,6 +121,8 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
         <TouchableOpacity
           activeOpacity={0.88}
           onPress={() => setActiveTab('manage')}
+          accessibilityLabel="My managed organizations"
+          accessibilityRole="button"
           style={[
             styles.segmentBtn,
             activeTab === 'manage' && { backgroundColor: colors.primary },
@@ -170,7 +176,7 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
               >
                 <TextInput
                   style={[styles.codeInput, { color: colors.foreground }]}
-                  placeholder="e.g. APEX2026"
+                  placeholder="Enter invite code"
                   placeholderTextColor={colors.mutedForeground}
                   value={inviteCodeInput}
                   onChangeText={(t) => {
@@ -189,6 +195,8 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
                     { backgroundColor: inviteCodeInput.trim() ? colors.primary : colors.muted },
                   ]}
                   onPress={handleJoinByCode}
+                  accessibilityLabel="Find organization by invite code"
+                  accessibilityRole="button"
                   disabled={isJoining || !inviteCodeInput.trim()}
                 >
                   {isJoining ? (
@@ -206,17 +214,6 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
                 </View>
               ) : null}
 
-              {/* Demo Shortcut */}
-              <TouchableOpacity
-                style={[styles.demoBtn, { backgroundColor: colors.primary + '10' }]}
-                onPress={() => router.push('/org/join/org_demo_gym' as any)}
-              >
-                <Ionicons name="sparkles" size={15} color={colors.primary} />
-                <Text style={[styles.demoBtnText, { color: colors.primary }]}>
-                  Try Demo Pass: Apex Fitness Gym
-                </Text>
-                <Ionicons name="chevron-forward" size={14} color={colors.primary} />
-              </TouchableOpacity>
             </View>
 
             {/* Issued Member Cards in Wallet */}
@@ -257,11 +254,11 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
                         </Text>
                         <View style={[styles.verifiedPill, { backgroundColor: colors.primary + '20' }]}>
                           <Ionicons name="checkmark-circle" size={12} color={colors.primary} />
-                          <Text style={[styles.verifiedText, { color: colors.primary }]}>VERIFIED</Text>
+                          <Text style={[styles.verifiedText, { color: colors.primary }]}>{card.status === 'revoked' ? 'REVOKED' : 'MEMBER PASS'}</Text>
                         </View>
                       </View>
                       <Text style={[styles.cardSub, { color: colors.mutedForeground }]} numberOfLines={1}>
-                        {card.nameOnCard || card.orgName || 'Official Member Pass'}
+                        {card.nameOnCard || card.orgName || 'Member Pass'}
                       </Text>
                     </View>
                     <Ionicons name="chevron-forward" size={18} color={colors.mutedForeground} />
@@ -278,6 +275,8 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
             {/* Create Studio Launch Banner */}
             <TouchableOpacity
               style={[styles.createStudioBanner, { backgroundColor: colors.primary }]}
+              accessibilityLabel="Launch card studio"
+              accessibilityRole="button"
               onPress={() => router.push('/org/create' as any)}
               activeOpacity={0.88}
             >

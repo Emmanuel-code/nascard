@@ -82,20 +82,22 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
 
   if (!card) return null;
 
-  // Generate 60-second time-hashed Zero-Knowledge Verification Payload
+  // Refreshing QR payload. NOTE: this is NOT signed or encrypted — it is
+  // plain JSON with a refresh timestamp, so it must never be presented as
+  // proof of identity. Venues should check it against their member list.
+  // (Server-signed rolling tokens are a separate, pending change.)
   const timeBlock = Math.floor(tokenSeed / (TOTAL_TTL * 1000));
-  const zkPayload = JSON.stringify({
+  const qrPayload = JSON.stringify({
     v: 'nascard_dynamic_v1',
     cid: card.id,
     cardId: card.id,
     type: card.cardType,
-    orgId: card.orgId || 'org_verified',
+    orgId: card.orgId || '',
     org: card.orgName || card.title,
     displayName: card.nameOnCard || card.title,
-    ref: card.idNumber ? `***${card.idNumber.slice(-4)}` : 'VERIFIED',
+    ref: card.idNumber ? `***${card.idNumber.slice(-4)}` : '',
     t: timeBlock,
     expiresAt: tokenSeed + TOTAL_TTL * 1000,
-    sig: `sig_${(tokenSeed % 999999).toString(36).toUpperCase()}`,
   });
 
   const progressPercent = Math.max(0, Math.min(100, (timeLeft / TOTAL_TTL) * 100));
@@ -116,23 +118,28 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
                 <Ionicons name="shield-checkmark" size={18} color={colors.primary} />
               </View>
               <View>
-                <Text style={[styles.modalTitle, { color: colors.foreground }]}>Encrypted Verification QR</Text>
+                <Text style={[styles.modalTitle, { color: colors.foreground }]}>Card QR Code</Text>
                 <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
-                  60s Zero-Knowledge Anti-Screenshot Pass
+                  Refreshes every 60 seconds · not a verified pass
                 </Text>
               </View>
             </View>
 
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+            <TouchableOpacity
+              onPress={onClose}
+              style={styles.closeBtn}
+              accessibilityLabel="Close QR code"
+              accessibilityRole="button"
+            >
               <Ionicons name="close" size={22} color={colors.mutedForeground} />
             </TouchableOpacity>
           </View>
 
-          {/* Live Anti-Screenshot Authenticity Banner */}
+          {/* Live clock banner (visual freshness cue only) */}
           <View style={[styles.liveBadgeRow, { backgroundColor: colors.primary + '14', borderColor: colors.primary + '35' }]}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Animated.View style={[styles.pulseDot, { transform: [{ scale: pulseBadge }] }]} />
-              <Text style={[styles.liveBadgeText, { color: colors.primary }]}>LIVE ANTI-SCREENSHOT PASS</Text>
+              <Text style={[styles.liveBadgeText, { color: colors.primary }]}>LIVE — SHOW AT CHECK-IN</Text>
             </View>
             <Text style={[styles.liveClockText, { color: colors.foreground }]}>
               {liveTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
@@ -141,7 +148,7 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
 
           {/* QR Display Frame with Holographic Security Sweep */}
           <View style={[styles.qrContainer, { backgroundColor: '#FFFFFF', borderColor: colors.border }]}>
-            <QRCode value={zkPayload} size={210} color="#0F172A" backgroundColor="#FFFFFF" />
+            <QRCode value={qrPayload} size={210} color="#0F172A" backgroundColor="#FFFFFF" />
             <View style={styles.logoWatermark}>
               <Ionicons name="shield-checkmark" size={20} color={colors.primary} />
             </View>
@@ -161,7 +168,7 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
             <View style={styles.timerRow}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                 <Ionicons name="timer-outline" size={16} color={colors.primary} />
-                <Text style={[styles.timerLabel, { color: colors.foreground }]}>Token Auto-Refresh</Text>
+                <Text style={[styles.timerLabel, { color: colors.foreground }]}>QR Refresh</Text>
               </View>
               <Text style={[styles.timerValue, { color: colors.primary }]}>{timeLeft}s</Text>
             </View>
@@ -184,13 +191,13 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
             <View style={styles.infoRow}>
               <Ionicons name="lock-closed" size={14} color="#10B981" />
               <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
-                Private info (phone/email) is hidden from scanner
+                Only the card name and last 4 ID digits are in this QR
               </Text>
             </View>
             <View style={styles.infoRow}>
               <Ionicons name="refresh-circle" size={14} color={colors.primary} />
               <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
-                Rotates every 60s to prevent screenshot fraud
+                Refreshes every 60s. This QR is not signed, so venues should verify against their member list
               </Text>
             </View>
           </View>
@@ -199,6 +206,8 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
           <TouchableOpacity
             style={[styles.doneBtn, { backgroundColor: colors.primary }]}
             onPress={onClose}
+            accessibilityLabel="Done, close QR code"
+            accessibilityRole="button"
           >
             <Text style={[styles.doneBtnText, { color: colors.primaryForeground }]}>Done</Text>
           </TouchableOpacity>
@@ -227,7 +236,10 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   closeBtn: {
-    padding: 6,
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
     borderRadius: 8,
   },
   badgeIcon: {

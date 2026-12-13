@@ -58,7 +58,7 @@ interface FormData {
 }
 
 type OcrStatus = 'idle' | 'scanning' | 'done' | 'failed';
-type OcrFailReason = 'no-key' | 'scan-failed' | null;
+type OcrFailReason = 'no-key' | 'scan-failed' | 'cloud-declined' | null;
 
 const OCR_LOG_PREFIX = '[cardOcr]';
 
@@ -141,7 +141,8 @@ function findNearestSpatialCandidate(
 }
 
 /**
- * ⚡ GLOBAL SPATIAL ON-DEVICE OCR ENGINE
+ * On-device OCR: ML Kit text recognition + spatial field extraction.
+ * The photo does not leave the device in this stage.
  */
 async function scanCardGlobally(imageUri: string): Promise<{ title: string; nameOnCard: string; idNumber: string; expiryDate: string } | null> {
   if (Platform.OS === 'web') return null;
@@ -200,14 +201,15 @@ async function scanCardGlobally(imageUri: string): Promise<{ title: string; name
       }
     }
 
-    // 2. ID NUMBER EXTRACTION (MRZ / Global Regex / Spatial Anchors)
-    const mrzMatch = result.text.match(/([A-Z0-9<]{9,12})/);
+    // 2. ID NUMBER EXTRACTION (pattern match / spatial anchors).
+    // NOTE: this is not MRZ parsing — no check-digit validation is done.
+    const docNumberMatch = result.text.match(/([A-Z0-9<]{9,12})/);
     const ghaMatch = result.text.match(/GHA-\d{9}-\d/i);
 
     if (ghaMatch) {
       idNumber = ghaMatch[0].toUpperCase();
-    } else if (mrzMatch && mrzMatch[1].replace(/</g, '').length >= 8) {
-      idNumber = mrzMatch[1].replace(/</g, '');
+    } else if (docNumberMatch && docNumberMatch[1].replace(/</g, '').length >= 8) {
+      idNumber = docNumberMatch[1].replace(/</g, '');
     } else {
       const idAnchors = spatialLines.filter((l) =>
         GLOBAL_ANCHORS.id.some((kw) => l.cleanText.includes(kw)),
@@ -304,10 +306,11 @@ Return ONLY a raw JSON object with keys: "title", "nameOnCard", "idNumber", "exp
       const timeout = setTimeout(() => controller.abort(), 10000);
 
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          // Key in a header, never in the URL (URLs get logged).
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify({
             contents: [
               {
@@ -369,18 +372,25 @@ async function scanCardImage(
   imageUri: string,
   cardType: CardType,
   userApiKey?: string,
+  requestCloudConsent?: () => Promise<boolean>,
 ): Promise<ScanCardResult> {
   const emptyResult: ScanCardResult = { title: '', nameOnCard: '', idNumber: '', expiryDate: '' };
   const geminiKey = userApiKey || process.env.EXPO_PUBLIC_GEMINI_API_KEY;
 
-  // 1. Stage 1: Global Spatial On-Device Engine (Zero latency)
+  // 1. Stage 1 (default): on-device ML Kit OCR. Nothing is uploaded.
   const spatialResult = await scanCardGlobally(imageUri);
   if (spatialResult && (spatialResult.idNumber || spatialResult.nameOnCard || spatialResult.title)) {
     return spatialResult;
   }
 
-  // 2. Stage 2: Fallback Cloud Multimodal AI
+  // 2. Stage 2 (opt-in only): cloud AI. The ID photo is uploaded to Google
+  // Gemini ONLY after explicit consent for this scan. No consent callback,
+  // or the user declines, means the photo stays on the device.
   if (geminiKey) {
+    const consented = requestCloudConsent ? await requestCloudConsent() : false;
+    if (!consented) {
+      return { ...emptyResult, failReason: 'cloud-declined' };
+    }
     try {
       const base64 = await uriToBase64(imageUri);
       if (base64) {
@@ -493,7 +503,19 @@ export default function AddCardScreen() {
     setOcrFailReason(null);
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
 
-    const result = await scanCardImage(uri, form.cardType, profile.geminiApiKey);
+    const result = await scanCardImage(uri, form.cardType, profile.geminiApiKey, () =>
+      new Promise<boolean>((resolve) => {
+        Alert.alert(
+          'Use cloud AI for this scan?',
+          'On-device scanning could not read this card. If you agree, this card photo will be sent to Google Gemini to extract the details. If you decline, the photo stays on your device and you can enter details manually.',
+          [
+            { text: 'Keep on device', style: 'cancel', onPress: () => resolve(false) },
+            { text: 'Send to Gemini', onPress: () => resolve(true) },
+          ],
+          { cancelable: false },
+        );
+      }),
+    );
 
     if (result.title || result.nameOnCard || result.idNumber || result.expiryDate) {
       setForm((f: any) => ({
@@ -645,6 +667,8 @@ export default function AddCardScreen() {
           You have reached the maximum limit of {FREE_CARD_LIMIT} cards on the free plan.
         </Text>
         <TouchableOpacity
+          accessibilityLabel="Upgrade to Pro, GH₵19 per month"
+          accessibilityRole="button"
           onPress={() => setPaywallVisible(true)}
           style={[{ backgroundColor: colors.primary, borderRadius: 14, paddingVertical: 14, paddingHorizontal: 32, marginBottom: 16 }]}
         >
@@ -652,7 +676,7 @@ export default function AddCardScreen() {
             Upgrade to Pro — GH₵ 19/mo
           </Text>
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => router.back()}>
+        <TouchableOpacity onPress={() => router.back()} accessibilityLabel="Go back" accessibilityRole="button">
           <Text style={[{ color: colors.mutedForeground, fontSize: 14, fontFamily: 'Inter_500Medium' }]}>Go back</Text>
         </TouchableOpacity>
       </View>
@@ -662,7 +686,12 @@ export default function AddCardScreen() {
   return (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
       <View style={[styles.header, { paddingTop: topPad + 12 }]}>
-        <TouchableOpacity onPress={goBack} style={styles.backBtn}>
+        <TouchableOpacity
+          onPress={goBack}
+          style={styles.backBtn}
+          accessibilityLabel={step <= 1 ? 'Close add card' : 'Back to previous step'}
+          accessibilityRole="button"
+        >
           <Ionicons name={step <= 1 ? 'close' : 'arrow-back'} size={24} color={colors.foreground} />
         </TouchableOpacity>
         <Text style={[styles.headerTitle, { color: colors.foreground }]}>
@@ -705,7 +734,7 @@ export default function AddCardScreen() {
         >
           <Text style={[styles.stepTitle, { color: colors.foreground }]}>Front of card</Text>
           <Text style={[styles.stepSub, { color: colors.mutedForeground }]}>
-            Take a photo — global spatial engine will auto-extract card details
+            Take a photo — on-device ML Kit scanning will try to auto-fill card details
           </Text>
 
           {form.frontImageUri ? (
@@ -719,6 +748,8 @@ export default function AddCardScreen() {
               </View>
               <View style={styles.imageActionButtons}>
                 <TouchableOpacity
+                  accessibilityLabel="Rotate front photo"
+                  accessibilityRole="button"
                   onPress={() => rotateImage('front')}
                   style={[styles.actionRoundBtn, { backgroundColor: 'rgba(0,0,0,0.65)' }]}
                   activeOpacity={0.8}
@@ -726,6 +757,8 @@ export default function AddCardScreen() {
                   <Ionicons name="refresh" size={16} color="#fff" />
                 </TouchableOpacity>
                 <TouchableOpacity
+                  accessibilityLabel="Remove front photo"
+                  accessibilityRole="button"
                   onPress={() => {
                     setForm((f) => ({ ...f, frontImageUri: null }));
                     setOcrStatus('idle');
@@ -742,7 +775,7 @@ export default function AddCardScreen() {
               {ocrStatus === 'scanning' && (
                 <View style={[styles.ocrBanner, { backgroundColor: colors.primary + 'EE' }]}>
                   <ActivityIndicator size="small" color="#fff" />
-                  <Text style={styles.ocrBannerText}>Processing with Global Spatial Engine…</Text>
+                  <Text style={styles.ocrBannerText}>Reading card on this device…</Text>
                 </View>
               )}
               {ocrStatus === 'done' && (
@@ -769,6 +802,8 @@ export default function AddCardScreen() {
                 setShowScanner(true);
               }}
               activeOpacity={0.88}
+              accessibilityLabel="Scan front of card"
+              accessibilityRole="button"
               style={[
                 styles.imagePlaceholder,
                 { borderColor: colors.primary, borderWidth: 2, backgroundColor: colors.card, height: 210, borderRadius: 16, position: 'relative' },
@@ -784,7 +819,7 @@ export default function AddCardScreen() {
                 Scan Front of Card
               </Text>
               <Text style={[styles.imagePlaceholderHint, { color: colors.mutedForeground, textAlign: 'center', paddingHorizontal: 20 }]}>
-                Tap to open viewfinder — auto-clips card edges & extracts details
+                Tap to open viewfinder — scanning happens on your device
               </Text>
             </TouchableOpacity>
           )}
@@ -799,6 +834,8 @@ export default function AddCardScreen() {
               }}
               style={[styles.imgBtn, { backgroundColor: colors.card, borderColor: colors.primary, borderWidth: 1.5 }]}
               activeOpacity={0.8}
+              accessibilityLabel="Scan card front with camera"
+              accessibilityRole="button"
             >
               <Ionicons name="scan" size={22} color={colors.primary} />
               <Text style={[styles.imgBtnText, { color: colors.foreground, fontFamily: 'Inter_700Bold' }]}>
@@ -812,6 +849,8 @@ export default function AddCardScreen() {
               }}
               style={[styles.imgBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
               activeOpacity={0.8}
+              accessibilityLabel="Choose card front photo from gallery"
+              accessibilityRole="button"
             >
               <Ionicons name="images" size={22} color={colors.primary} />
               <Text style={[styles.imgBtnText, { color: colors.foreground }]}>Gallery</Text>
@@ -820,6 +859,8 @@ export default function AddCardScreen() {
 
           <TouchableOpacity
             onPress={() => setStep(3)}
+            accessibilityLabel="Enter card details manually"
+            accessibilityRole="button"
             style={{
               flexDirection: 'row',
               alignItems: 'center',
@@ -839,7 +880,7 @@ export default function AddCardScreen() {
           <View style={[styles.ocrHint, { backgroundColor: colors.card, borderColor: colors.border }]}>
             <Ionicons name="sparkles" size={16} color={colors.primary} />
             <Text style={[styles.ocrHintText, { color: colors.mutedForeground }]}>
-              The photo IS your 3D digital card face. Extra text details are 100% optional.
+              The photo is your digital card face. Text details are optional. Cloud AI is only used if you agree when asked.
             </Text>
           </View>
         </ScrollView>
@@ -864,6 +905,8 @@ export default function AddCardScreen() {
               </View>
               <View style={styles.imageActionButtons}>
                 <TouchableOpacity
+                  accessibilityLabel="Rotate back photo"
+                  accessibilityRole="button"
                   onPress={() => rotateImage('back')}
                   style={[styles.actionRoundBtn, { backgroundColor: 'rgba(0,0,0,0.65)' }]}
                   activeOpacity={0.8}
@@ -871,6 +914,8 @@ export default function AddCardScreen() {
                   <Ionicons name="refresh" size={16} color="#fff" />
                 </TouchableOpacity>
                 <TouchableOpacity
+                  accessibilityLabel="Remove back photo"
+                  accessibilityRole="button"
                   onPress={() => setForm((f) => ({ ...f, backImageUri: null }))}
                   style={[styles.actionRoundBtn, { backgroundColor: colors.destructive }]}
                   activeOpacity={0.8}
@@ -888,6 +933,8 @@ export default function AddCardScreen() {
                 setShowScanner(true);
               }}
               activeOpacity={0.88}
+              accessibilityLabel="Scan back of card"
+              accessibilityRole="button"
               style={[
                 styles.imagePlaceholder,
                 { borderColor: colors.border, backgroundColor: colors.card, height: 210, borderRadius: 16, position: 'relative' },
@@ -912,6 +959,8 @@ export default function AddCardScreen() {
                 setShowScanner(true);
               }}
               style={[styles.imgBtn, { backgroundColor: colors.card, borderColor: colors.primary, borderWidth: 1.5 }]}
+              accessibilityLabel="Scan card back with camera"
+              accessibilityRole="button"
             >
               <Ionicons name="scan" size={22} color={colors.primary} />
               <Text style={[styles.imgBtnText, { color: colors.foreground, fontFamily: 'Inter_700Bold' }]}>
@@ -924,6 +973,8 @@ export default function AddCardScreen() {
                 if (uri) setForm((f) => ({ ...f, backImageUri: uri }));
               }}
               style={[styles.imgBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
+              accessibilityLabel="Choose card back photo from gallery"
+              accessibilityRole="button"
             >
               <Ionicons name="images" size={22} color={colors.primary} />
               <Text style={[styles.imgBtnText, { color: colors.foreground }]}>Gallery</Text>
@@ -932,6 +983,8 @@ export default function AddCardScreen() {
 
           <TouchableOpacity
             onPress={() => setShowScanner(true)}
+            accessibilityLabel="Scan barcode on card"
+            accessibilityRole="button"
             style={[
               styles.scanBarcodeBtn,
               {
@@ -982,7 +1035,7 @@ export default function AddCardScreen() {
               <View style={[styles.ocrSuccessBanner, { backgroundColor: '#00C896' + '18', borderColor: '#00C896' + '44' }]}>
                 <Ionicons name="sparkles" size={15} color="#00C896" />
                 <Text style={[styles.ocrSuccessText, { color: '#00C896' }]}>
-                  Auto-filled by Spatial AI — review and edit if needed
+                  Auto-filled from scan — review and edit if needed
                 </Text>
               </View>
             ) : (
@@ -1002,6 +1055,9 @@ export default function AddCardScreen() {
                   return (
                     <TouchableOpacity
                       key={t.key}
+                      accessibilityLabel={`Card category ${t.label}`}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected: isSelected }}
                       onPress={() => setForm((f) => ({ ...f, cardType: t.key }))}
                       style={{
                         flexDirection: 'row',
@@ -1044,11 +1100,12 @@ export default function AddCardScreen() {
                     {hasOcrValue && (
                       <View style={styles.ocrTag}>
                         <Ionicons name="sparkles" size={10} color={colors.primary} />
-                        <Text style={[styles.ocrTagText, { color: colors.primary }]}>AI</Text>
+                        <Text style={[styles.ocrTagText, { color: colors.primary }]}>SCAN</Text>
                       </View>
                     )}
                   </View>
                   <TextInput
+                    accessibilityLabel={field.label}
                     value={form[field.key as keyof FormData] as string}
                     onChangeText={(v: string) => {
                       if (field.key === 'idNumber') {
@@ -1091,6 +1148,8 @@ export default function AddCardScreen() {
       >
         {step < 3 ? (
           <TouchableOpacity
+            accessibilityLabel="Continue"
+            accessibilityRole="button"
             onPress={() => {
               if (step === 1) {
                 handleContinueFromFront();
@@ -1128,6 +1187,8 @@ export default function AddCardScreen() {
           </TouchableOpacity>
         ) : (
           <TouchableOpacity
+            accessibilityLabel="Save card"
+            accessibilityRole="button"
             onPress={handleSave}
             style={[styles.nextBtn, { backgroundColor: colors.primary }]}
             activeOpacity={0.85}
@@ -1138,7 +1199,12 @@ export default function AddCardScreen() {
         )}
 
         {step === 2 && !form.backImageUri && (
-          <TouchableOpacity onPress={() => setStep(3)} style={styles.skipStep}>
+          <TouchableOpacity
+            onPress={() => setStep(3)}
+            style={styles.skipStep}
+            accessibilityLabel="Skip back side"
+            accessibilityRole="button"
+          >
             <Text style={[styles.skipStepText, { color: colors.mutedForeground }]}>
               Skip — no back side
             </Text>

@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { ProfileType, UserProfile } from '@/types/card';
 
 const PROFILE_KEY = '@nascard:profile';
@@ -27,41 +27,60 @@ const ProfileContext = createContext<ProfileContextValue>({} as ProfileContextVa
 export function ProfileProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<UserProfile>(defaultProfile);
   const [isLoading, setIsLoading] = useState(true);
+  // Latest profile, updated synchronously. Updates computed from a stale
+  // render closure used to overwrite each other (e.g. onboarding wrote the
+  // PIN, then a later update built from the pre-PIN profile erased it).
+  const profileRef = useRef<UserProfile>(defaultProfile);
+
+  const applyProfile = useCallback((next: UserProfile) => {
+    profileRef.current = next;
+    setProfile(next);
+    AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(next)).catch((err) =>
+      console.warn('[ProfileContext] Failed to persist profile:', err),
+    );
+  }, []);
 
   useEffect(() => {
+    let cancelled = false;
     AsyncStorage.getItem(PROFILE_KEY)
       .then((raw) => {
-        if (raw) {
-          try {
-            setProfile(JSON.parse(raw));
-          } catch {
-            // Corrupted storage — reset to defaults rather than crashing
-            console.warn('[ProfileContext] Corrupted profile data in storage, resetting to defaults.');
-          }
+        if (cancelled || !raw) return;
+        try {
+          const parsed = JSON.parse(raw);
+          // Merge over defaults so fields added in newer builds exist, and
+          // never let a partial stored profile drop the PIN/lock settings.
+          const merged = { ...defaultProfile, ...parsed };
+          profileRef.current = merged;
+          setProfile(merged);
+        } catch {
+          console.warn('[ProfileContext] Corrupted profile data in storage, keeping defaults.');
         }
       })
-      .finally(() => setIsLoading(false));
+      .catch((err) => console.warn('[ProfileContext] Failed to load profile:', err))
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
-
-  const persist = useCallback(async (updated: UserProfile) => {
-    setProfile(updated);
-    await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(updated));
-  }, []);
-
-  const setActiveProfile = useCallback(
-    (p: ProfileType) => persist({ ...profile, activeProfile: p }),
-    [profile, persist],
-  );
 
   const updateProfile = useCallback(
-    (updates: Partial<UserProfile>) => persist({ ...profile, ...updates }),
-    [profile, persist],
+    (updates: Partial<UserProfile>) => {
+      applyProfile({ ...profileRef.current, ...updates });
+    },
+    [applyProfile],
+  );
+
+  const setActiveProfile = useCallback(
+    (p: ProfileType) => updateProfile({ activeProfile: p }),
+    [updateProfile],
   );
 
   const completeOnboarding = useCallback(
     (displayName: string, email: string) =>
-      persist({ ...profile, displayName, email, hasCompletedOnboarding: true }),
-    [profile, persist],
+      updateProfile({ displayName, email, hasCompletedOnboarding: true }),
+    [updateProfile],
   );
 
   return (

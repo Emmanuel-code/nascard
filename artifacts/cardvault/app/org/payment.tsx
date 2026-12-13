@@ -16,6 +16,18 @@ import { useOrg } from '@/contexts/OrgContext';
 import { usePro } from '@/contexts/ProContext';
 import { useColors } from '@/hooks/useColors';
 
+const PAYSTACK_CHECKOUT_HOSTS = ['checkout.paystack.com', 'checkout.paystack.co'];
+
+function isValidCheckoutUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && PAYSTACK_CHECKOUT_HOSTS.includes(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export default function PaymentScreen() {
   const {
     orgId,
@@ -26,6 +38,7 @@ export default function PaymentScreen() {
     photoUri,
     customFieldsData: rawFields,
     orgTier,
+    billingCycle,
   } = useLocalSearchParams<{
     orgId: string;
     authorizationUrl: string;
@@ -35,6 +48,7 @@ export default function PaymentScreen() {
     photoUri: string;
     customFieldsData: string;
     orgTier: string;
+    billingCycle: string;
   }>();
 
   const colors = useColors();
@@ -49,6 +63,7 @@ export default function PaymentScreen() {
   const [webViewError, setWebViewError] = useState('');
   const [webViewLoading, setWebViewLoading] = useState(true);
   const verifyCalledRef = useRef(false);
+  const checkoutUrlValid = isValidCheckoutUrl(authorizationUrl) && !!reference;
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // ── Warm up the Render server the moment the payment screen mounts ──────────
@@ -66,7 +81,7 @@ export default function PaymentScreen() {
 
   // 30-second WebView timeout & background auto-verify poll
   React.useEffect(() => {
-    if (authorizationUrl && !paymentDone) {
+    if (checkoutUrlValid && !paymentDone) {
       timeoutRef.current = setTimeout(() => {
         if (webViewLoading) {
           setWebViewError('Paystack is taking too long to load. Please check your connection and try again.');
@@ -98,10 +113,10 @@ export default function PaymentScreen() {
             }
           } else if (orgId?.startsWith('org_plan_')) {
             const cleanOrgId = orgId.replace('org_plan_', '');
-            const targetTier = orgTier && (orgTier === 'pro' || orgTier === 'enterprise')
-              ? orgTier
-              : reference?.includes('enterprise') ? 'enterprise' : 'pro';
-            const targetBillingCycle = reference?.includes('_yearly_') ? 'yearly' : 'monthly';
+            if (orgTier !== 'pro' && orgTier !== 'enterprise') return;
+            if (billingCycle !== 'monthly' && billingCycle !== 'yearly') return;
+            const targetTier = orgTier;
+            const targetBillingCycle = billingCycle;
 
             const verifyRes = await fetch(`${apiBase}/api/paystack/verify-org-payment`, {
               method: 'POST',
@@ -138,34 +153,23 @@ export default function PaymentScreen() {
 
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
 
-  const domSuccessRef = useRef(false);
-
+  // A success-looking URL is only a hint to ask the server. It is never
+  // proof of payment: Pro/org tiers/passes activate solely on the
+  // server's verification response below.
   const handleNavigationChange = async (navState: WebViewNavigation) => {
     const url = navState.url || '';
-    console.log('💳 [PAYSTACK WEBVIEW NAV]: Navigated to URL:', url);
-
-    const isSuccess =
-      url.includes('nascard://payment/success') ||
-      url.includes('nascard://payment/pro-success') ||
+    const looksFinished =
+      url.includes('nascard://payment/') ||
+      url.includes('/paystack/callback') ||
       url.includes('checkout.paystack.com/success') ||
-      url.includes('paystack.com/receipt') ||
-      url.includes('paystack.co/receipt') ||
-      url.includes('status=success') ||
-      url.includes('status=successful') ||
-      url.includes('success=true');
-
-    if (isSuccess) {
-      domSuccessRef.current = true;
-      if (!verifyCalledRef.current) {
-        console.log('💳 [PAYSTACK WEBVIEW NAV]: Payment success URL detected! Triggering verification...');
-        verifyCalledRef.current = true;
-        handleVerify();
-      }
+      url.includes('checkout.paystack.co/success');
+    if (looksFinished && !verifyCalledRef.current) {
+      verifyCalledRef.current = true;
+      handleVerify();
     }
   };
 
   const handleVerify = async (retryCount = 0) => {
-    console.log('💳 [PAYSTACK VERIFY LOG]: Starting payment verification for orgId:', orgId, 'ref:', reference, 'retry:', retryCount, 'domSuccess:', domSuccessRef.current);
     if (isVerifying && retryCount === 0) return;
     setIsVerifying(true);
     setError('');
@@ -202,21 +206,21 @@ export default function PaymentScreen() {
 
         console.log('💳 [PAYSTACK VERIFY-SUB RESPONSE]:', JSON.stringify(data));
 
-        // 1. Direct Server Confirmation
+        // Server confirmation is the ONLY path to Pro. There is no
+        // WebView/DOM "Successful" fallback.
         if (data?.valid) {
-          setPaymentDone(true);
-          await setProActive(memberEmail);
-          setTimeout(() => router.replace('/(tabs)/profile' as any), 400);
-          return;
-        }
-
-        // 2. Gateway DOM / Receipt Confirmation Fallback
-        // If Paystack WebView already confirmed payment success (user got email confirmation & success screen)
-        if (domSuccessRef.current) {
-          console.log('🎉 [PAYSTACK VERIFY]: Success confirmed via Paystack gateway DOM! Activating Pro...');
-          setPaymentDone(true);
-          await setProActive(memberEmail);
-          setTimeout(() => router.replace('/(tabs)/profile' as any), 400);
+          const activated = await setProActive(memberEmail, reference);
+          if (activated) {
+            setPaymentDone(true);
+            setTimeout(() => router.replace('/(tabs)/profile' as any), 400);
+            return;
+          }
+          setPaymentDone(false);
+          setError(
+            'Payment was reported by the server but Pro could not be activated on this device. Tap Verify Now to retry — do not pay again.',
+          );
+          verifyCalledRef.current = false;
+          setIsVerifying(false);
           return;
         }
 
@@ -237,10 +241,17 @@ export default function PaymentScreen() {
 
       if (orgId.startsWith('org_plan_')) {
         const cleanOrgId = orgId.replace('org_plan_', '');
-        const targetTier = orgTier && (orgTier === 'pro' || orgTier === 'enterprise')
-          ? orgTier
-          : reference?.includes('enterprise') ? 'enterprise' : 'pro';
-        const targetBillingCycle = reference?.includes('_yearly_') ? 'yearly' : 'monthly';
+        if (
+          (orgTier !== 'pro' && orgTier !== 'enterprise') ||
+          (billingCycle !== 'monthly' && billingCycle !== 'yearly')
+        ) {
+          setError('This upgrade link is missing its plan details, so it cannot be verified. If you paid, contact support with your payment reference — do not pay again.');
+          verifyCalledRef.current = false;
+          setIsVerifying(false);
+          return;
+        }
+        const targetTier = orgTier;
+        const targetBillingCycle = billingCycle;
 
         let verifyData: any = null;
         try {
@@ -261,22 +272,23 @@ export default function PaymentScreen() {
 
         console.log('💳 [PAYSTACK VERIFY-ORG RESPONSE]:', JSON.stringify(verifyData));
 
-        if (verifyData?.valid || domSuccessRef.current) {
-          const rawOrgs = await AsyncStorage.getItem('@nascard:managed_orgs');
-          let list = rawOrgs ? JSON.parse(rawOrgs) : [];
-          const idx = list.findIndex((o: any) => o.id === cleanOrgId);
+        if (verifyData?.valid) {
+          // Store only what the server returned; never fabricate the tier
+          // locally. Preserve the manager PIN known on this device.
           if (verifyData?.organization) {
-            if (idx >= 0) list[idx] = verifyData.organization;
-            else list.push(verifyData.organization);
-          } else if (idx >= 0) {
-            list[idx] = {
-              ...list[idx],
-              tier: targetTier,
-              memberLimit: targetTier === 'enterprise' ? 10000 : 500,
-              billingCycle: targetBillingCycle,
+            const rawOrgs = await AsyncStorage.getItem('@nascard:managed_orgs');
+            let list: any[] = [];
+            try { list = rawOrgs ? JSON.parse(rawOrgs) : []; } catch { list = []; }
+            const idx = list.findIndex((o: any) => o.id === cleanOrgId);
+            const merged = {
+              ...(idx >= 0 ? list[idx] : {}),
+              ...verifyData.organization,
+              managerPin: (idx >= 0 ? list[idx]?.managerPin : undefined) || verifyData.organization.managerPin,
             };
+            if (idx >= 0) list[idx] = merged;
+            else list.push(merged);
+            await AsyncStorage.setItem('@nascard:managed_orgs', JSON.stringify(list));
           }
-          await AsyncStorage.setItem('@nascard:managed_orgs', JSON.stringify(list));
           setPaymentDone(true);
           setTimeout(() => router.replace(`/org/manage/${cleanOrgId}` as any), 400);
           return;
@@ -396,11 +408,14 @@ export default function PaymentScreen() {
           <Text style={styles.errorText}>{error}</Text>
           <TouchableOpacity
             style={[styles.verifyBtn, { backgroundColor: colors.primary }]}
+            accessibilityLabel="Verify payment again"
+            accessibilityRole="button"
             onPress={() => {
               verifyCalledRef.current = false;
               setError('');
               setPaymentDone(false);
               setIsVerifying(false);
+              handleVerify();
             }}
           >
             <Ionicons name="refresh" size={18} color={colors.primaryForeground} />
@@ -417,7 +432,7 @@ export default function PaymentScreen() {
       ) : null}
 
       {/* Paystack WebView */}
-      {!paymentDone && !error && authorizationUrl ? (
+      {!paymentDone && !error && checkoutUrlValid ? (
         <>
           {webViewError ? (
             <View style={styles.webFallbackContainer}>
@@ -444,41 +459,15 @@ export default function PaymentScreen() {
               <WebView
                 source={{ uri: authorizationUrl }}
                 onNavigationStateChange={handleNavigationChange}
-                injectedJavaScript={`
-                  (function() {
-                    function checkSuccess() {
-                      var text = document.body ? document.body.innerText || '' : '';
-                      if (text.indexOf('Successful') !== -1 || text.indexOf('Payment Successful') !== -1 || text.indexOf('Transaction Successful') !== -1) {
-                        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'PAYSTACK_SUCCESS' }));
-                      }
-                    }
-                    setInterval(checkSuccess, 800);
-                  })();
-                  true;
-                `}
-                onMessage={(event) => {
-                  try {
-                    const data = JSON.parse(event.nativeEvent.data);
-                    if (data?.type === 'PAYSTACK_SUCCESS') {
-                      domSuccessRef.current = true;
-                      if (!verifyCalledRef.current) {
-                        console.log('💳 [PAYSTACK DOM DETECTED SUCCESS]: Auto-triggering verification...');
-                        verifyCalledRef.current = true;
-                        handleVerify();
-                      }
-                    }
-                  } catch {}
-                }}
                 onShouldStartLoadWithRequest={(request) => {
                   const url = request.url || '';
                   if (
-                    url.includes('nascard://') ||
-                    url.includes('status=success') ||
-                    url.includes('status=successful') ||
+                    url.includes('nascard://payment/') ||
                     url.includes('/paystack/callback') ||
-                    url.includes('checkout.paystack.com/success')
+                    url.includes('checkout.paystack.com/success') ||
+                    url.includes('checkout.paystack.co/success')
                   ) {
-                    domSuccessRef.current = true;
+                    // Hint only: ask the server; never grant on URL alone.
                     if (!verifyCalledRef.current) {
                       verifyCalledRef.current = true;
                       handleVerify();
@@ -522,6 +511,8 @@ export default function PaymentScreen() {
                   gap: 8,
                 }}
                 disabled={isVerifying}
+                accessibilityLabel="I have completed payment, verify now"
+                accessibilityRole="button"
                 onPress={() => {
                   handleVerify();
                 }}
@@ -549,7 +540,7 @@ export default function PaymentScreen() {
           <Ionicons name="alert-circle-outline" size={48} color={"#EF4444"} />
           <Text style={[styles.webFallbackTitle, { color: colors.foreground }]}>Payment Not Initialized</Text>
           <Text style={[styles.webFallbackSub, { color: colors.mutedForeground }]}>
-            The Paystack checkout URL was not generated. Please go back and try again.
+            This payment link is missing or invalid, so no payment was started. Please go back and try again.
           </Text>
           <TouchableOpacity
             style={[styles.verifyBtn, { backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }]}

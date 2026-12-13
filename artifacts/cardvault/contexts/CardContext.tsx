@@ -2,13 +2,27 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { Card, ProfileType } from '@/types/card';
 import { getDaysUntilExpiry } from '@/types/card';
-import { uploadCloudBackup, loadCloudPassword } from '@/lib/cloudBackup';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 
 const CARDS_KEY = '@nascard:cards_v2';
 const CARDS_KEY_LEGACY = '@nascard:cards';
 const SEEDED_SAMPLES_KEY = '@nascard:seeded_samples_v1';
 const DEBOUNCE_MS = 600;
+
+// Free-plan limit, enforced here so EVERY path that adds cards (manual add,
+// share import, backup restore, org join) respects it — not just add-card UI.
+export const FREE_CARD_LIMIT = 5;
+const PRO_STATUS_KEY = '@nascard:pro_status';
+
+async function assertWithinFreeLimit(resultingCards: Card[]): Promise<void> {
+  const realCount = resultingCards.filter((c) => !c.isSample).length;
+  if (realCount <= FREE_CARD_LIMIT) return;
+  const pro = await AsyncStorage.getItem(PRO_STATUS_KEY).catch(() => null);
+  if (pro === 'true') return;
+  throw new Error(
+    `Free plan limit reached: nascard Free holds ${FREE_CARD_LIMIT} cards and this would make ${realCount}. ` +
+      'Delete a card or upgrade to Pro (GH₵19/month) — nothing was added or removed.',
+  );
+}
 
 // Flip to false to disable/hide demo cards across ALL installs
 const SHOW_DEMO_CARDS = false;
@@ -216,21 +230,8 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
           console.warn('[CardContext] Failed to persist cards:', err);
         }
 
-        if (isSupabaseConfigured) {
-          try {
-            const { data: { user } } = await supabase.auth.getUser();
-            if (user) {
-              const password = await loadCloudPassword();
-              if (password) {
-                uploadCloudBackup(cardsToSave, password).catch((e) =>
-                  console.warn('[CardContext] Background cloud sync failed:', e)
-                );
-              }
-            }
-          } catch {
-            // Ignore background sync errors
-          }
-        }
+        // Cloud sync is disabled until authenticated cloud backup ships;
+        // cards stay on this device (use the password-encrypted file backup).
       }
     }, DEBOUNCE_MS);
   }, []);
@@ -246,6 +247,11 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
         updatedAt: data.updatedAt || now,
       };
       const updated = [...cards.filter((c) => c.id !== cardId), card];
+      // Only a genuinely new card can breach the limit; edits/re-issues of
+      // an existing card always go through.
+      if (!cards.some((c) => c.id === cardId)) {
+        await assertWithinFreeLimit(updated);
+      }
       await persist(updated);
       return card;
     },
@@ -282,7 +288,7 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
         .filter((c) => {
           if (!c.expiryDate) return false;
           const days = getDaysUntilExpiry(c.expiryDate);
-          return !isNaN(days) && days <= withinDays;
+          return !isNaN(days) && days >= 0 && days <= withinDays;
         })
         .sort((a, b) => {
           const dA = getDaysUntilExpiry(a.expiryDate);
@@ -312,12 +318,14 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
       const now = new Date().toISOString();
       if (mode === 'replace') {
         const refreshed = incoming.map((c) => ({ ...c, updatedAt: now }));
+        await assertWithinFreeLimit(refreshed);
         await persist(refreshed);
       } else {
         const existingIds = new Set(cards.map((c) => c.id));
         const toAdd = incoming
           .filter((c) => !existingIds.has(c.id))
           .map((c) => ({ ...c, updatedAt: now }));
+        await assertWithinFreeLimit([...cards, ...toAdd]);
         await persist([...cards, ...toAdd]);
       }
     },

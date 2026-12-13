@@ -49,7 +49,7 @@ export default function ProfileScreen() {
   const { cards } = useCards();
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
 
-  const { isPro } = usePro();
+  const { isPro, proExpiresAt } = usePro();
   const [paywallVisible, setPaywallVisible] = useState(false);
   const [tutorialVisible, setTutorialVisible] = useState(false);
   const [backupModalVisible, setBackupModalVisible] = useState(false);
@@ -63,10 +63,6 @@ export default function ProfileScreen() {
   const [pinStep, setPinStep] = useState<PinFlowStep>('set');
   const [firstPin, setFirstPin] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
-
-  // Gemini Vision API Key state
-  const [geminiKeyInput, setGeminiKeyInput] = useState(profile.geminiApiKey ?? '');
-  const [showGeminiKey, setShowGeminiKey] = useState(false);
 
   const saveProfile = async () => {
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -185,7 +181,11 @@ export default function ProfileScreen() {
             <Text style={styles.proEmoji}>👑</Text>
             <View style={{ flex: 1 }}>
               <Text style={[styles.proTitle, { color: colors.primary }]}>nascard Pro</Text>
-              <Text style={[styles.proSub, { color: colors.mutedForeground }]}>All features unlocked</Text>
+              <Text style={[styles.proSub, { color: colors.mutedForeground }]}>
+                {proExpiresAt
+                  ? `Unlimited cards · expires ${new Date(proExpiresAt).toLocaleDateString()}`
+                  : 'Unlimited cards'}
+              </Text>
             </View>
             <View style={[styles.proBadge, { backgroundColor: colors.primary }]}>
               <Text style={[styles.proBadgeText, { color: colors.primaryForeground }]}>ACTIVE</Text>
@@ -194,12 +194,14 @@ export default function ProfileScreen() {
         ) : (
           <TouchableOpacity
             onPress={() => setPaywallVisible(true)}
+            accessibilityLabel="Upgrade to Pro, GH₵19 per month"
+            accessibilityRole="button"
             style={[styles.proBanner, styles.proBannerCta, { backgroundColor: colors.primary, borderColor: colors.primary }]}
           >
             <Text style={styles.proEmoji}>👑</Text>
             <View style={{ flex: 1 }}>
               <Text style={[styles.proTitle, { color: colors.primaryForeground }]}>Upgrade to Pro</Text>
-              <Text style={[styles.proSub, { color: colors.primaryForeground + 'BB' }]}>GH₵ 19/mo · Unlimited cards + all features</Text>
+              <Text style={[styles.proSub, { color: colors.primaryForeground + 'BB' }]}>GH₵ 19/mo · Unlimited cards</Text>
             </View>
             <Ionicons name="chevron-forward" size={18} color={colors.primaryForeground} />
           </TouchableOpacity>
@@ -221,6 +223,7 @@ export default function ProfileScreen() {
                   value={name}
                   onChangeText={setName}
                   style={[styles.editInput, { color: colors.foreground, borderColor: colors.border }]}
+                  accessibilityLabel="Display name"
                   placeholder="Display name"
                   placeholderTextColor={colors.mutedForeground}
                 />
@@ -228,16 +231,26 @@ export default function ProfileScreen() {
                   value={email}
                   onChangeText={setEmail}
                   style={[styles.editInput, { color: colors.foreground, borderColor: colors.border }]}
+                  accessibilityLabel="Email, optional, used for Pro purchase and restore"
                   placeholder="Email (optional)"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="email-address"
                   autoCapitalize="none"
                 />
                 <View style={styles.editActions}>
-                  <TouchableOpacity onPress={saveProfile} style={[styles.saveBtn, { backgroundColor: colors.primary }]}>
+                  <TouchableOpacity
+                    onPress={saveProfile}
+                    accessibilityLabel="Save profile"
+                    accessibilityRole="button"
+                    style={[styles.saveBtn, { backgroundColor: colors.primary }]}
+                  >
                     <Text style={[styles.saveBtnText, { color: colors.primaryForeground }]}>Save</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={() => { setName(profile.displayName); setEmail(profile.email); setEditing(false); }}>
+                  <TouchableOpacity
+                    onPress={() => { setName(profile.displayName); setEmail(profile.email); setEditing(false); }}
+                    accessibilityLabel="Cancel editing profile"
+                    accessibilityRole="button"
+                  >
                     <Text style={[styles.cancelText, { color: colors.mutedForeground }]}>Cancel</Text>
                   </TouchableOpacity>
                 </View>
@@ -250,7 +263,12 @@ export default function ProfileScreen() {
                 {profile.email ? (
                   <Text style={[styles.profileEmail, { color: colors.mutedForeground }]}>{profile.email}</Text>
                 ) : null}
-                <TouchableOpacity onPress={() => setEditing(true)} style={styles.editBtn}>
+                <TouchableOpacity
+                  onPress={() => setEditing(true)}
+                  style={styles.editBtn}
+                  accessibilityLabel="Edit profile"
+                  accessibilityRole="button"
+                >
                   <Text style={[styles.editBtnText, { color: colors.primary }]}>Edit profile</Text>
                 </TouchableOpacity>
               </>
@@ -280,6 +298,8 @@ export default function ProfileScreen() {
           <Text style={[styles.sectionLabel, { color: colors.mutedForeground }]}>BUSINESS & PASS STUDIO</Text>
           
           <TouchableOpacity
+            accessibilityLabel="Open Pass Studio and organization hub"
+            accessibilityRole="button"
             onPress={() => router.push('/org' as any)}
             style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
             activeOpacity={0.7}
@@ -295,6 +315,8 @@ export default function ProfileScreen() {
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityLabel="Verify member QR code"
+            accessibilityRole="button"
             onPress={() => router.push('/org/scan-verify' as any)}
             style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
             activeOpacity={0.7}
@@ -324,6 +346,7 @@ export default function ProfileScreen() {
               </Text>
             </View>
             <Switch
+              accessibilityLabel="App lock"
               value={profile.appLockEnabled}
               onValueChange={handleAppLockToggle}
               disabled={Platform.OS === 'web'}
@@ -358,6 +381,9 @@ export default function ProfileScreen() {
                   return (
                     <TouchableOpacity
                       key={opt.min}
+                      accessibilityLabel={`Lock after ${opt.label}`}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected: isSelected }}
                       onPress={async () => {
                         await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                         updateProfile({ lockTimeoutMinutes: opt.min });
@@ -400,6 +426,8 @@ export default function ProfileScreen() {
           {/* PIN code row */}
           {Platform.OS !== 'web' && (
             <TouchableOpacity
+              accessibilityLabel={profile.pinHash ? 'Remove PIN code' : 'Set up PIN code'}
+              accessibilityRole="button"
               onPress={profile.pinHash ? handleRemovePin : openPinSetup}
               style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
               activeOpacity={0.7}
@@ -434,6 +462,7 @@ export default function ProfileScreen() {
               </Text>
             </View>
             <Switch
+              accessibilityLabel="Expiry reminders"
               value={profile.notificationsEnabled}
               onValueChange={handleNotificationsToggle}
               disabled={Platform.OS === 'web'}
@@ -447,6 +476,8 @@ export default function ProfileScreen() {
         <View style={styles.sectionGroup}>
           <Text style={[styles.sectionLabel, { color: colors.mutedForeground }]}>DATA</Text>
           <TouchableOpacity
+            accessibilityLabel="Open backup and restore"
+            accessibilityRole="button"
             onPress={() => setBackupModalVisible(true)}
             style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
             activeOpacity={0.7}
@@ -455,7 +486,7 @@ export default function ProfileScreen() {
             <View style={styles.rowContent}>
               <Text style={[styles.rowText, { color: colors.foreground }]}>Backup & Restore</Text>
               <Text style={[styles.rowSub, { color: colors.mutedForeground }]}>
-                Export encrypted backup to cloud storage
+                Password-encrypted backup file · cloud sync temporarily unavailable
               </Text>
             </View>
             <Ionicons name="chevron-forward" size={16} color={colors.mutedForeground} />
@@ -464,6 +495,8 @@ export default function ProfileScreen() {
           {/* Share nascard App */}
         {/* Share nascard App */}
 <TouchableOpacity
+  accessibilityLabel="Share nascard app"
+  accessibilityRole="button"
   onPress={async () => {
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
 
@@ -516,6 +549,8 @@ export default function ProfileScreen() {
   {/* Visual Interactive Tutorial */}
   <TouchableOpacity
     style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
+    accessibilityLabel="Open app guide and tutorial"
+    accessibilityRole="button"
     onPress={() => {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       setTutorialVisible(true);
@@ -526,7 +561,7 @@ export default function ProfileScreen() {
     <View style={styles.rowContent}>
       <Text style={[styles.rowText, { color: colors.foreground }]}>App Guide & Visual Tutorial</Text>
       <Text style={[styles.rowSub, { color: colors.mutedForeground }]}>
-        Learn AI scanning, 3D card deck & pass claims
+        Learn on-device scanning, card deck & passes
       </Text>
     </View>
     <Ionicons name="chevron-forward" size={16} color={colors.mutedForeground} />
@@ -535,6 +570,8 @@ export default function ProfileScreen() {
   {/* Rate & Review on Play Store */}
  <TouchableOpacity
   style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
+  accessibilityLabel="Rate nascard or send feedback"
+  accessibilityRole="button"
   onPress={async () => {
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     
@@ -574,13 +611,15 @@ export default function ProfileScreen() {
   {/* Privacy Policy */}
   <TouchableOpacity
     style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
+    accessibilityLabel="Open privacy policy"
+    accessibilityRole="link"
     onPress={() => Linking.openURL('https://nascard-api.onrender.com/privacy-policy')}
     activeOpacity={0.7}
   >
     <Ionicons name="shield-checkmark-outline" size={20} color={colors.mutedForeground} />
     <View style={styles.rowContent}>
       <Text style={[styles.rowText, { color: colors.foreground }]}>Privacy Policy</Text>
-      <Text style={[styles.rowSub, { color: colors.mutedForeground }]}>AES-256 local storage & data rights</Text>
+      <Text style={[styles.rowSub, { color: colors.mutedForeground }]}>How your data is stored & your rights</Text>
     </View>
     <Ionicons name="open-outline" size={16} color={colors.mutedForeground} />
   </TouchableOpacity>
@@ -588,6 +627,8 @@ export default function ProfileScreen() {
   {/* Terms of Service */}
   <TouchableOpacity
     style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
+    accessibilityLabel="Open terms of service"
+    accessibilityRole="link"
     onPress={() => Linking.openURL('https://nascard-api.onrender.com/terms-of-service')}
     activeOpacity={0.7}
   >
@@ -602,10 +643,12 @@ export default function ProfileScreen() {
   {/* Contact Support */}
   <TouchableOpacity
     style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
+    accessibilityLabel="Contact support"
+    accessibilityRole="button"
     onPress={() =>
       showCustomAlert(
         'Contact Support',
-        'Need assistance or reporting a pass issue?\n\n🏢 Company: Septnova\n📧 Support: septnova.contact@gmail.com\n💬 Response Time: Within 24 hours',
+        'Need assistance or reporting a pass issue?\n\n🏢 Septnova\n📧 Support: septnova.contact@gmail.com\n💬 We reply as soon as we can.',
         [{ text: 'Close', style: 'default' }],
         { type: 'info', icon: 'mail' },
       )
@@ -622,11 +665,13 @@ export default function ProfileScreen() {
 
   {/* About & Version Info */}
   <TouchableOpacity
+    accessibilityLabel="About nascard wallet, version 2.6.0"
+    accessibilityRole="button"
     style={[styles.versionRow, { backgroundColor: colors.card, borderColor: colors.border }]}
     onPress={() =>
       Alert.alert(
         'About nascard Wallet',
-        'nascard is a high-security 3D digital card wallet & pass verification system.\n\nVersion: 1.0.0 (Build 1)\nPublisher: Septnova\nEngine: Expo Router & React Native',
+        'nascard is a digital card wallet for IDs, memberships and passes, with on-device scanning and PIN/biometric lock.\n\nVersion: 2.6.0\nPublisher: Septnova',
       )
     }
     activeOpacity={0.7}
@@ -634,9 +679,9 @@ export default function ProfileScreen() {
     <Ionicons name="information-circle-outline" size={20} color={colors.primary} />
     <View style={{ flex: 1 }}>
       <Text style={[styles.rowText, { color: colors.foreground }]}>nascard Wallet</Text>
-      <Text style={[styles.rowSub, { color: colors.mutedForeground }]}>Septnova Release · v1.0.0</Text>
+      <Text style={[styles.rowSub, { color: colors.mutedForeground }]}>Septnova · v2.6.0</Text>
     </View>
-    <Text style={[styles.versionText, { color: colors.primary, fontFamily: 'Inter_700Bold' }]}>v1.0.0</Text>
+    <Text style={[styles.versionText, { color: colors.primary, fontFamily: 'Inter_700Bold' }]}>v2.6.0</Text>
   </TouchableOpacity>
 </View>
       </ScrollView>
@@ -653,6 +698,8 @@ export default function ProfileScreen() {
 
           <TouchableOpacity
             onPress={() => setPinModalVisible(false)}
+            accessibilityLabel="Close PIN setup"
+            accessibilityRole="button"
             style={[styles.modalClose, { backgroundColor: colors.muted }]}
           >
             <Ionicons name="close" size={18} color={colors.foreground} />

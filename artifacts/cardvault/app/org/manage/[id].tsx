@@ -4,6 +4,7 @@ import * as Haptics from 'expo-haptics';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Modal,
   Platform,
@@ -49,12 +50,12 @@ export default function OrgManagerDashboardScreen() {
     bulkExpireOrgMembers,
     bulkRevokeOrgMembers,
     deleteOrg,
-    resetManagerPin,
   } = useOrg();
 
   const [org, setOrg] = useState<Organization | null>(null);
   const [members, setMembers] = useState<OrgMember[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [showPosterModal, setShowPosterModal] = useState(false);
 
   // Payout / Withdrawal Modal State
@@ -83,11 +84,6 @@ export default function OrgManagerDashboardScreen() {
 
   // Security PIN Reset Modal
   const [showPinResetModal, setShowPinResetModal] = useState(false);
-  const [pinResetStep, setPinResetStep] = useState<'request' | 'verify'>('request');
-  const [generatedOtp, setGeneratedOtp] = useState('');
-  const [inputOtp, setInputOtp] = useState('');
-  const [newPinInput, setNewPinInput] = useState('');
-  const [confirmPinInput, setConfirmPinInput] = useState('');
 
   // Danger Zone Org Deletion Modal
   const [showDeleteOrgModal, setShowDeleteOrgModal] = useState(false);
@@ -228,7 +224,11 @@ export default function OrgManagerDashboardScreen() {
       if (importedCount > 0) {
         const targetOrgId = org?.id || id || 'org';
         await bulkAddOrgMembers(targetOrgId, newMembers);
-        setMembers((prev) => [...prev, ...newMembers]);
+        setMembers((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          newMembers.forEach((m) => byId.set(m.id, m));
+          return Array.from(byId.values());
+        });
         if (org) {
           setOrg({
             ...org,
@@ -240,12 +240,18 @@ export default function OrgManagerDashboardScreen() {
 
         Alert.alert(
           'Smart Import Complete! 🎉',
-          `Successfully processed ${importedCount} member passes with dynamic column mapping.\n\nDetected Fields: ${headers.join(', ')}\n\nMembers can claim their cards immediately via the invite code or join link.\n\nJoin Link: ${joinLink}`,
+          `The server accepted ${importedCount} member records.\n\nDetected Fields: ${headers.join(', ')}\n\nMembers can claim their cards via the invite code or join link.\n\nJoin Link: ${joinLink}`,
           [
             {
               text: 'Copy Join Link',
-              onPress: () => {
-                Share.share({ message: `Claim your official ${org?.name || 'Campus'} Digital Pass on nascard: ${joinLink}` });
+              onPress: async () => {
+                try {
+                  const Clipboard = await import('expo-clipboard');
+                  await Clipboard.setStringAsync(joinLink);
+                  Alert.alert('Copied', 'Join link copied to your clipboard.');
+                } catch {
+                  Alert.alert('Copy Failed', `Copy was not available. The join link is: ${joinLink}`);
+                }
               },
             },
             { text: 'Done', style: 'cancel' },
@@ -256,75 +262,37 @@ export default function OrgManagerDashboardScreen() {
       } else {
         Alert.alert('No Valid Rows', 'Could not parse any member rows. Please check your CSV data.');
       }
-    } catch (e) {
+    } catch (e: any) {
       console.warn('Import error:', e);
-      Alert.alert('Import Error', 'Failed to process CSV import.');
+      Alert.alert('Import Failed', e?.message || 'Failed to process CSV import. No passes were issued.');
     } finally {
       setIsImportingCsv(false);
     }
   };
 
+  // Co-admins and ownership handover have no server endpoint yet. Changing
+  // them only on this phone and announcing success would leave the real
+  // organization unchanged, so refuse honestly until the server supports it.
   const handleAddCoAdmin = async () => {
-    if (!org) return;
-    if (!coAdminEmail.trim() || !coAdminName.trim()) {
-      Alert.alert('Missing Fields', 'Please enter both name and email for the co-admin.');
-      return;
-    }
-    const updatedAdmins = [
-      ...(org.coAdmins || []),
-      {
-        email: coAdminEmail.trim(),
-        name: coAdminName.trim(),
-        role: 'admin' as const,
-        addedAt: new Date().toISOString(),
-      },
-    ];
-    const updatedOrg = { ...org, coAdmins: updatedAdmins };
-    setOrg(updatedOrg);
     setShowCoAdminModal(false);
-    setCoAdminEmail('');
-    setCoAdminName('');
-    Alert.alert('Co-Admin Added 🎉', `${coAdminName.trim()} can now log in and manage ${org.name}.`);
+    Alert.alert(
+      'Not Available Yet',
+      'Adding a co-admin needs a server update before it can be done safely, so no co-admin was added.',
+    );
   };
 
-  const handleRemoveCoAdmin = (emailToRemove: string) => {
-    if (!org) return;
-    Alert.alert('Remove Co-Admin', `Revoke admin access for ${emailToRemove}?`, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Revoke',
-        style: 'destructive',
-        onPress: () => {
-          const updated = (org.coAdmins || []).filter((a) => a.email !== emailToRemove);
-          setOrg({ ...org, coAdmins: updated });
-        },
-      },
-    ]);
+  const handleRemoveCoAdmin = (_emailToRemove: string) => {
+    Alert.alert(
+      'Not Available Yet',
+      'Removing a co-admin needs a server update before it can be done safely, so nothing was changed.',
+    );
   };
 
   const handleHandoverOwnership = async () => {
-    if (!org) return;
-    if (!handoverEmail.trim() || !handoverName.trim()) {
-      Alert.alert('Fields Required', 'Please enter the new owner name and email.');
-      return;
-    }
-    if (org.managerPin && handoverPin.trim() !== org.managerPin) {
-      Alert.alert('Incorrect PIN', 'The manager PIN entered is invalid.');
-      return;
-    }
-    const updatedOrg = {
-      ...org,
-      managerEmail: handoverEmail.trim(),
-      managerName: handoverName.trim(),
-    };
-    setOrg(updatedOrg);
     setShowHandoverModal(false);
-    setHandoverEmail('');
-    setHandoverName('');
-    setHandoverPin('');
     Alert.alert(
-      'Ownership Transferred! 🤝',
-      `Full organization control of ${org.name} has been transferred to ${handoverName.trim()} (${handoverEmail.trim()}).`,
+      'Not Available Yet',
+      'Transferring ownership needs a server update before it can be done safely, so ownership was not transferred.',
     );
   };
 
@@ -412,10 +380,16 @@ export default function OrgManagerDashboardScreen() {
         getOrgDetails(id),
         getOrgMembers(id),
       ]);
-      if (orgRes) setOrg(orgRes);
+      if (orgRes) {
+        setOrg(orgRes);
+        setLoadFailed(false);
+      } else if (!showRefreshingSpinner) {
+        setLoadFailed(true);
+      }
       if (memberRes) setMembers(memberRes);
     } catch (err) {
       console.warn('[Org Dashboard] Refresh error:', err);
+      if (!showRefreshingSpinner) setLoadFailed(true);
     } finally {
       setIsLoading(false);
       if (showRefreshingSpinner) setIsRefreshing(false);
@@ -459,10 +433,14 @@ export default function OrgManagerDashboardScreen() {
           style: 'destructive',
           onPress: async () => {
             if (!org) return;
-            await revokeMember(org.id, member.id);
-            setMembers((prev) =>
-              prev.map((m) => (m.id === member.id ? { ...m, status: 'revoked' } : m)),
-            );
+            try {
+              await revokeMember(org.id, member.id);
+              setMembers((prev) =>
+                prev.map((m) => (m.id === member.id ? { ...m, status: 'revoked' as const } : m)),
+              );
+            } catch (e: any) {
+              Alert.alert('Revoke Failed', e?.message || 'This member was not revoked.');
+            }
           },
         },
       ],
@@ -499,18 +477,21 @@ export default function OrgManagerDashboardScreen() {
 
     if (region === 'manual') {
       Alert.alert(
-        'Manual Payout Request',
-        'Your withdrawal request has been received. Our team will contact your account manager email to process this transfer within 2–3 business days.',
+        'Payouts Not Available Yet',
+        'Withdrawals are not available for this region yet, so no payout request was submitted and no money was moved.',
       );
+      return;
     }
 
-    // Security PIN Enforcement
-    const expectedPin = org.managerPin || '1234';
-    if (managerPinInput.trim() !== expectedPin) {
-      Alert.alert(
-        'Security PIN Required',
-        'The Manager PIN you entered is incorrect. Please enter your 4-digit security PIN or tap "Forgot PIN" to reset it via your manager email.',
-      );
+    // Manager PIN: checked locally only when this device knows it; the
+    // server always receives it (x-manager-pin) and makes the final call.
+    // Never accept a shared default PIN.
+    if (!managerPinInput.trim()) {
+      Alert.alert('Security PIN Required', 'Enter your manager PIN to request a withdrawal.');
+      return;
+    }
+    if (org.managerPin && managerPinInput.trim() !== org.managerPin) {
+      Alert.alert('Incorrect PIN', 'The manager PIN you entered is incorrect.');
       return;
     }
 
@@ -522,6 +503,7 @@ export default function OrgManagerDashboardScreen() {
         bankName: selectedProvider.name,
         accountNumber: accountNumber.trim(),
         accountName: accountName.trim() || org.managerName,
+        managerPin: managerPinInput.trim(),
       });
 
       setOrg(updatedOrg);
@@ -557,10 +539,14 @@ export default function OrgManagerDashboardScreen() {
           text: 'Expire All Passes',
           style: 'destructive',
           onPress: async () => {
-            const count = await bulkExpireOrgMembers(org.id);
-            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-            setMembers((prev) => prev.map((m) => ({ ...m, status: 'expired' as const })));
-            Alert.alert('Bulk Expiration Complete', `Successfully marked ${count} member passes as expired.`);
+            try {
+              const count = await bulkExpireOrgMembers(org.id);
+              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+              setMembers((prev) => prev.map((m) => ({ ...m, status: 'expired' as const })));
+              Alert.alert('Bulk Expiration Complete', `Marked ${count} member passes as expired.`);
+            } catch (e: any) {
+              Alert.alert('Not Done', e?.message || 'No passes were expired.');
+            }
           },
         },
       ],
@@ -574,17 +560,21 @@ export default function OrgManagerDashboardScreen() {
     }
     Alert.alert(
       'Bulk Revoke All Passes 🛑',
-      `EMERGENCY: This will immediately revoke gate access for ALL ${members.length} members. Door scanners will reject their QR codes instantly.`,
+      `EMERGENCY: This will revoke gate access for ALL ${members.length} members once the server confirms it.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Revoke All Immediately',
           style: 'destructive',
           onPress: async () => {
-            const count = await bulkRevokeOrgMembers(org.id);
-            await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-            setMembers((prev) => prev.map((m) => ({ ...m, status: 'revoked' as const })));
-            Alert.alert('Emergency Revocation Executed', `${count} member credentials have been revoked.`);
+            try {
+              const count = await bulkRevokeOrgMembers(org.id);
+              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+              setMembers((prev) => prev.map((m) => ({ ...m, status: 'revoked' as const })));
+              Alert.alert('Emergency Revocation Executed', `${count} member credentials have been revoked.`);
+            } catch (e: any) {
+              Alert.alert('Not Done', e?.message || 'No passes were revoked.');
+            }
           },
         },
       ],
@@ -592,44 +582,14 @@ export default function OrgManagerDashboardScreen() {
   };
 
   const handleSendPinResetOtp = async () => {
-    if (!org?.managerEmail) {
-      Alert.alert('No Manager Email', 'This organization does not have an admin email configured.');
-      return;
-    }
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    setGeneratedOtp(code);
-    setPinResetStep('verify');
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    Alert.alert(
-      'Security Code Dispatched ✉️',
-      `A 6-digit PIN reset code has been generated for ${org.managerEmail}.\n\nReset OTP: ${code}\n(In production, this is emailed automatically to ${org.managerEmail})`,
-    );
-  };
-
-  const handleConfirmPinReset = async () => {
-    if (inputOtp.trim() !== generatedOtp) {
-      Alert.alert('Invalid OTP', 'The 6-digit verification code is incorrect.');
-      return;
-    }
-    if (newPinInput.length !== 4 || !/^\d{4}$/.test(newPinInput)) {
-      Alert.alert('Invalid PIN', 'Please enter a valid 4-digit numerical PIN.');
-      return;
-    }
-    if (newPinInput !== confirmPinInput) {
-      Alert.alert('PIN Mismatch', 'New PIN and confirmation PIN do not match.');
-      return;
-    }
-
-    if (!org) return;
-    await resetManagerPin(org.id, newPinInput);
-    setOrg({ ...org, managerPin: newPinInput });
+    // PIN reset by email code is not implemented on the server yet. Never
+    // generate a code on the phone or display it on screen — that would
+    // let anyone holding the phone reset the manager PIN.
     setShowPinResetModal(false);
-    setInputOtp('');
-    setNewPinInput('');
-    setConfirmPinInput('');
-    setPinResetStep('request');
-    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    Alert.alert('Security PIN Updated! 🔐', 'Your Manager PIN has been successfully reset.');
+    Alert.alert(
+      'Not Available Yet',
+      'Resetting the manager PIN needs a server update (a code emailed to the manager) before it can be done safely, so your PIN was not changed.',
+    );
   };
 
   const handleDeleteOrg = async () => {
@@ -638,9 +598,8 @@ export default function OrgManagerDashboardScreen() {
       Alert.alert('Confirmation Mismatch', `Please type "${org.name}" exactly to confirm.`);
       return;
     }
-    const expectedPin = org.managerPin || '1234';
-    if (deletePinInput.trim() !== expectedPin) {
-      Alert.alert('Invalid PIN', 'The manager PIN entered is incorrect.');
+    if (!deletePinInput.trim() || (org.managerPin && deletePinInput.trim() !== org.managerPin)) {
+      Alert.alert('Invalid PIN', 'Enter your manager PIN to continue.');
       return;
     }
 
@@ -663,49 +622,70 @@ export default function OrgManagerDashboardScreen() {
 
   const handleUpgrade = async (targetTier: 'pro' | 'enterprise') => {
     if (!org) return;
+    if (!org.managerEmail) {
+      Alert.alert('Manager Email Required', 'This organization has no manager email for payment receipts, so the upgrade was not started.');
+      return;
+    }
     setIsUpgrading(true);
     try {
-      setShowUpgradeModal(false);
+      // Server price table: Pro GH₵149/mo or GH₵1,430/yr;
+      // Enterprise GH₵499/mo or GH₵4,790/yr.
       const amountGhs = targetTier === 'pro'
-        ? (upgradeBillingCycle === 'monthly' ? 199 : 1800)
-        : (upgradeBillingCycle === 'monthly' ? 1499 : 12000);
+        ? (upgradeBillingCycle === 'monthly' ? 149 : 1430)
+        : (upgradeBillingCycle === 'monthly' ? 499 : 4790);
 
-      const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
-      let authUrl = '';
-
+      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 60000);
+      let data: any = null;
       try {
-        const resp = await fetch(`${apiBase}/api/paystack/pro-checkout`, {
+        const resp = await fetch(`${apiBase}/api/paystack/org-checkout`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
-            email: org.managerEmail || 'admin@nascard.app',
+            email: org.managerEmail,
+            orgId: org.id,
+            tier: targetTier,
+            billingCycle: upgradeBillingCycle,
             amount: amountGhs,
           }),
         });
-        if (resp.ok) {
-          const data = await resp.json();
-          authUrl = data.authorizationUrl || '';
+        data = await resp.json().catch(() => null);
+        if (!resp.ok) {
+          throw new Error(data?.error || 'Checkout could not be started.');
         }
-      } catch (e) {
-        console.warn('Paystack init fallback:', e);
+      } catch (e: any) {
+        throw new Error(
+          e?.name === 'AbortError'
+            ? 'The payment server took too long to respond (it can take up to a minute to wake up). You have not been charged; please try again.'
+            : e?.message || 'Checkout could not be started. You have not been charged.',
+        );
+      } finally {
+        clearTimeout(timer);
       }
 
-      // Navigate to Paystack WebView payment screen
+      if (!data?.authorizationUrl || !data?.reference) {
+        throw new Error('Checkout did not return a payment link. You have not been charged; please try again.');
+      }
+
+      setShowUpgradeModal(false);
+      // Tier changes only after the payment screen verifies with the
+      // server — never optimistically here.
       router.push({
         pathname: '/org/payment',
         params: {
-          authorizationUrl: authUrl,
+          authorizationUrl: data.authorizationUrl,
           orgId: `org_plan_${org.id}`,
-          reference: `nascard_upgrade_${targetTier}_${org.id}_${Date.now()}`,
+          orgTier: targetTier,
+          billingCycle: upgradeBillingCycle,
+          reference: data.reference,
           memberName: `${org.name} (${targetTier.toUpperCase()} ${upgradeBillingCycle.toUpperCase()} Tier)`,
-          memberEmail: org.managerEmail || 'admin@nascard.app',
+          memberEmail: org.managerEmail,
         },
       } as any);
-
-      const newLimit = targetTier === 'pro' ? 500 : 10000;
-      setOrg({ ...org, tier: targetTier, memberLimit: newLimit, billingCycle: upgradeBillingCycle });
-    } catch (e) {
-      Alert.alert('Error', 'Upgrade failed. Please try again.');
+    } catch (e: any) {
+      Alert.alert('Upgrade Not Started', e?.message || 'Upgrade failed. You have not been charged.');
     } finally {
       setIsUpgrading(false);
     }
@@ -715,9 +695,38 @@ export default function OrgManagerDashboardScreen() {
 
   if (isLoading || !org) {
     return (
-      <View style={[styles.root, styles.center, { backgroundColor: colors.background }]}>
-        <Ionicons name="briefcase-outline" size={32} color={colors.primary} />
-        <Text style={[styles.loadingText, { color: colors.foreground }]}>Loading Dashboard...</Text>
+      <View style={[styles.root, styles.center, { backgroundColor: colors.background, paddingHorizontal: 32 }]}>
+        {loadFailed && !isLoading ? (
+          <>
+            <Ionicons name="alert-circle-outline" size={40} color={colors.primary} />
+            <Text style={[styles.loadingText, { color: colors.foreground, textAlign: 'center' }]}>
+              Could not load this organization
+            </Text>
+            <Text style={{ color: colors.mutedForeground, textAlign: 'center' }}>
+              It may not exist, or the server could not be reached (it can take up to a minute to
+              wake up).
+            </Text>
+            <TouchableOpacity
+              onPress={() => { setIsLoading(true); setLoadFailed(false); loadDashboardData(false); }}
+              accessibilityLabel="Try loading the dashboard again"
+              accessibilityRole="button"
+              style={{ backgroundColor: colors.primary, paddingHorizontal: 24, paddingVertical: 12, borderRadius: 12 }}
+            >
+              <Text style={{ color: colors.primaryForeground, fontFamily: 'Inter_700Bold' }}>Try Again</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => router.back()} accessibilityLabel="Go back" accessibilityRole="button">
+              <Text style={{ color: colors.primary, fontFamily: 'Inter_600SemiBold' }}>Go Back</Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <>
+            <ActivityIndicator size="large" color={colors.primary} />
+            <Text style={[styles.loadingText, { color: colors.foreground }]}>Loading Dashboard...</Text>
+            <Text style={{ color: colors.mutedForeground, textAlign: 'center' }}>
+              This can take up to a minute while the server wakes up.
+            </Text>
+          </>
+        )}
       </View>
     );
   }
@@ -736,13 +745,13 @@ export default function OrgManagerDashboardScreen() {
     <View style={[styles.root, { backgroundColor: colors.background }]}>
       {/* Top Bar */}
       <View style={[styles.topBar, { paddingTop: topPad + 8, borderColor: colors.border }]}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
+        <TouchableOpacity onPress={() => router.back()} style={styles.backBtn} accessibilityLabel="Go back" accessibilityRole="button">
           <Ionicons name="arrow-back" size={24} color={colors.foreground} />
         </TouchableOpacity>
         <Text style={[styles.topTitle, { color: colors.foreground }]} numberOfLines={1}>
           {org.name} Dashboard
         </Text>
-        <TouchableOpacity onPress={handleShareInvite} style={styles.shareHeaderBtn}>
+        <TouchableOpacity onPress={handleShareInvite} style={styles.shareHeaderBtn} accessibilityLabel="Share invite" accessibilityRole="button">
           <Ionicons name="share-social-outline" size={22} color={colors.primary} />
         </TouchableOpacity>
       </View>
@@ -767,7 +776,7 @@ export default function OrgManagerDashboardScreen() {
               <Text style={styles.dashBannerName}>{org.name}</Text>
               <Text style={styles.dashBannerLoc}>
                 <Ionicons name="location-outline" size={12} color="rgba(255,255,255,0.8)" />{' '}
-                {org.location || 'Official Pass'}
+                {org.location || 'Digital Pass'}
               </Text>
             </View>
             <View style={styles.inviteBadgeBox}>
@@ -1042,11 +1051,11 @@ export default function OrgManagerDashboardScreen() {
               </TouchableOpacity>
               {members.length > 0 && (
                 <>
-                  <TouchableOpacity onPress={handleBulkExpire} style={[styles.exportCsvBtn, { backgroundColor: '#F59E0B20' }]}>
+                  <TouchableOpacity onPress={handleBulkExpire} accessibilityLabel="Bulk expire passes" accessibilityRole="button" style={[styles.exportCsvBtn, { backgroundColor: '#F59E0B20' }]}>
                     <Ionicons name="time-outline" size={14} color="#F59E0B" />
                     <Text style={[styles.exportCsvText, { color: '#F59E0B' }]}>Expire All</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={handleBulkRevoke} style={[styles.exportCsvBtn, { backgroundColor: '#EF444420' }]}>
+                  <TouchableOpacity onPress={handleBulkRevoke} accessibilityLabel="Bulk revoke passes" accessibilityRole="button" style={[styles.exportCsvBtn, { backgroundColor: '#EF444420' }]}>
                     <Ionicons name="ban-outline" size={14} color="#EF4444" />
                     <Text style={[styles.exportCsvText, { color: '#EF4444' }]}>Revoke All</Text>
                   </TouchableOpacity>
@@ -1412,6 +1421,8 @@ export default function OrgManagerDashboardScreen() {
                         },
                       ]}
                       onPress={() => handleUpgrade('pro')}
+                      accessibilityLabel="Upgrade to Pro tier"
+                      accessibilityRole="button"
                       disabled={isUpgrading || isCurrentExact}
                     >
                       <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1419,7 +1430,7 @@ export default function OrgManagerDashboardScreen() {
                           Pro Tier {isCurrentExact ? '✓ (Active)' : org.tier === 'pro' ? '🔄 (Switch Cycle)' : ''}
                         </Text>
                         <Text style={[styles.tierOptionPrice, { color: colors.primary }]}>
-                          {upgradeBillingCycle === 'monthly' ? 'GH₵ 199 / mo' : 'GH₵ 1,800 / yr'}
+                          {upgradeBillingCycle === 'monthly' ? 'GH₵ 149 / mo' : 'GH₵ 1,430 / yr'}
                         </Text>
                       </View>
                       <Text style={[styles.tierOptionSub, { color: colors.mutedForeground }]}>
@@ -1443,6 +1454,8 @@ export default function OrgManagerDashboardScreen() {
                         },
                       ]}
                       onPress={() => handleUpgrade('enterprise')}
+                      accessibilityLabel="Upgrade to Enterprise tier"
+                      accessibilityRole="button"
                       disabled={isUpgrading || isCurrentExact}
                     >
                       <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1450,11 +1463,11 @@ export default function OrgManagerDashboardScreen() {
                           Enterprise Tier {isCurrentExact ? '✓ (Active)' : org.tier === 'enterprise' ? '🔄 (Switch Cycle)' : ''}
                         </Text>
                         <Text style={[styles.tierOptionPrice, { color: '#8B5CF6' }]}>
-                          {upgradeBillingCycle === 'monthly' ? 'GH₵ 1,499 / mo' : 'GH₵ 12,000 / yr'}
+                          {upgradeBillingCycle === 'monthly' ? 'GH₵ 499 / mo' : 'GH₵ 4,790 / yr'}
                         </Text>
                       </View>
                       <Text style={[styles.tierOptionSub, { color: colors.mutedForeground }]}>
-                        Up to 10,000 active members + multi-admin accounts + priority support (Best for Universities & High Schools)
+                        Up to 10,000 active members + fee collection + custom card themes + door scanner
                       </Text>
                     </TouchableOpacity>
                   );
@@ -1776,7 +1789,7 @@ export default function OrgManagerDashboardScreen() {
                     <View style={{ flex: 1 }}>
                       <Text style={{ fontSize: 16, fontFamily: 'Inter_700Bold', color: '#FFFFFF' }}>{selectedMemberToPrint.memberName}</Text>
                       <Text style={{ fontSize: 11, fontFamily: 'Inter_400Regular', color: 'rgba(255,255,255,0.85)' }}>
-                        {selectedMemberToPrint.memberEmail || 'Verified Passholder'}
+                        {selectedMemberToPrint.memberEmail || 'Member'}
                       </Text>
                       <Text style={{ fontSize: 11, fontFamily: 'Inter_700Bold', color: org.cardLayout === 'executive_gold' ? '#FFD700' : '#F59E0B', marginTop: 4 }}>
                         Token: {selectedMemberToPrint.verificationToken.slice(0, 12)}...
@@ -1813,7 +1826,7 @@ export default function OrgManagerDashboardScreen() {
           </View>
         </Modal>
 
-        {/* ── Security PIN Reset Modal (Email OTP) ── */}
+        {/* ── Security PIN Reset Modal (not available yet) ── */}
         <Modal
           visible={showPinResetModal}
           transparent
@@ -1833,63 +1846,21 @@ export default function OrgManagerDashboardScreen() {
               </View>
 
               <Text style={[styles.withdrawModalSub, { color: colors.mutedForeground, marginBottom: 10 }]}>
-                {pinResetStep === 'request'
-                  ? `Send a secure 6-digit confirmation code to your registered admin email (${org.managerEmail}) to authorize resetting your security PIN.`
-                  : `Enter the 6-digit OTP code sent to ${org.managerEmail} along with your new 4-digit PIN.`}
+                PIN reset by emailed code is not available yet. It needs a server update so the code
+                is sent to the manager email ({org.managerEmail || 'not set'}) and never shown on
+                this screen. Your current PIN is unchanged.
               </Text>
-
-              {pinResetStep === 'request' ? (
-                <TouchableOpacity
-                  style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 8 }]}
-                  onPress={handleSendPinResetOtp}
-                  activeOpacity={0.85}
-                >
-                  <Ionicons name="mail-outline" size={18} color={colors.primaryForeground} />
-                  <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>
-                    Send Reset Code to {org.managerEmail}
-                  </Text>
-                </TouchableOpacity>
-              ) : (
-                <View style={{ gap: 10 }}>
-                  <TextInput
-                    value={inputOtp}
-                    onChangeText={setInputOtp}
-                    placeholder="6-digit Verification Code (OTP)"
-                    placeholderTextColor={colors.mutedForeground}
-                    keyboardType="number-pad"
-                    maxLength={6}
-                    style={[styles.withdrawInput, { color: colors.foreground, backgroundColor: colors.background, borderColor: colors.border }]}
-                  />
-                  <TextInput
-                    value={newPinInput}
-                    onChangeText={setNewPinInput}
-                    placeholder="New 4-digit PIN"
-                    placeholderTextColor={colors.mutedForeground}
-                    keyboardType="number-pad"
-                    maxLength={4}
-                    secureTextEntry
-                    style={[styles.withdrawInput, { color: colors.foreground, backgroundColor: colors.background, borderColor: colors.border }]}
-                  />
-                  <TextInput
-                    value={confirmPinInput}
-                    onChangeText={setConfirmPinInput}
-                    placeholder="Confirm New 4-digit PIN"
-                    placeholderTextColor={colors.mutedForeground}
-                    keyboardType="number-pad"
-                    maxLength={4}
-                    secureTextEntry
-                    style={[styles.withdrawInput, { color: colors.foreground, backgroundColor: colors.background, borderColor: colors.border }]}
-                  />
-                  <TouchableOpacity
-                    style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 6 }]}
-                    onPress={handleConfirmPinReset}
-                    activeOpacity={0.85}
-                  >
-                    <Ionicons name="checkmark-circle-outline" size={18} color={colors.primaryForeground} />
-                    <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>Confirm & Save PIN</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
+              <TouchableOpacity
+                style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 8 }]}
+                onPress={handleSendPinResetOtp}
+                activeOpacity={0.85}
+                accessibilityLabel="Close PIN reset"
+                accessibilityRole="button"
+              >
+                <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>
+                  Got It
+                </Text>
+              </TouchableOpacity>
             </View>
           </View>
         </Modal>
