@@ -15,6 +15,8 @@ import QRCode from 'react-native-qrcode-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useColors } from '@/hooks/useColors';
 import type { Card } from '@/types/card';
+import { API_BASE_URL } from '@/lib/shareLinks';
+import { useAuth } from '@/contexts/AuthContext';
 
 interface SecurityQRModalProps {
   card: Card | null;
@@ -22,14 +24,22 @@ interface SecurityQRModalProps {
   onClose: () => void;
 }
 
-const TOTAL_TTL = 60; // 60 seconds
+// Signed rolling tokens are re-fetched every 45s. The countdown shown is
+// derived from the server-provided expiry when present, otherwise from the
+// 45s refresh cycle — never invented.
+const REFRESH_MS = 45000;
+
+type QrStatus = 'loading' | 'signed' | 'unsigned';
 
 export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps) {
   const colors = useColors();
   const insets = useSafeAreaInsets();
-  const [timeLeft, setTimeLeft] = useState(TOTAL_TTL);
-  const [tokenSeed, setTokenSeed] = useState(Date.now());
-  const [liveTime, setLiveTime] = useState(new Date());
+  const accessToken = useAuth()?.accessToken ?? null;
+  const [status, setStatus] = useState<QrStatus>('loading');
+  const [signedToken, setSignedToken] = useState<string | null>(null);
+  const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
+  const [nextRefreshMs, setNextRefreshMs] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(Date.now());
 
   // Holographic security sweep animation
   const sweepAnim = useRef(new Animated.Value(0)).current;
@@ -59,36 +69,110 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
     };
   }, [visible, sweepAnim, pulseBadge]);
 
-  // Timer countdown & auto-refresh token seed every 60s + live second tick
+  // Fetch a server-signed rolling token for org passes and refresh it every
+  // 45s. Contract: POST /organizations/:id/qr-token
+  // { memberId, verificationToken } -> { token, expiresAt }.
+  // If the card is not an org pass, has no verification token, or the fetch
+  // fails for any reason, fall back to a static unsigned QR that is labelled
+  // as such — never presented as verified.
   useEffect(() => {
     if (!visible || !card) return;
-    setTimeLeft(TOTAL_TTL);
-    setTokenSeed(Date.now());
+    let cancelled = false;
 
-    const interval = setInterval(() => {
-      setLiveTime(new Date());
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          setTokenSeed(Date.now());
-          return TOTAL_TTL;
+    const orgId = card.orgId;
+    const verificationToken = (card as any).verificationToken as string | undefined;
+    const memberId = ((card as any).memberId as string | undefined) || card.id;
+
+    if (!orgId || !verificationToken) {
+      setStatus('unsigned');
+      setSignedToken(null);
+      setExpiresAtMs(null);
+      setNextRefreshMs(null);
+      return;
+    }
+
+    async function fetchSignedToken() {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20000);
+        let res: Response;
+        try {
+          res = await fetch(
+            `${API_BASE_URL}/organizations/${encodeURIComponent(orgId!)}/qr-token`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+              },
+              body: JSON.stringify({ memberId, verificationToken }),
+              signal: controller.signal,
+            },
+          );
+        } finally {
+          clearTimeout(timer);
         }
-        return prev - 1;
-      });
-    }, 1000);
+        const json = await res.json().catch(() => null);
+        const token = json?.token || json?.qrToken || json?.signedToken;
+        if (!res.ok || !token || typeof token !== 'string') {
+          throw new Error(json?.error || 'Signed QR token was not issued.');
+        }
+        if (cancelled) return;
+        const expiryRaw = json?.expiresAt;
+        const expiryMs =
+          typeof expiryRaw === 'number'
+            ? expiryRaw < 1e12
+              ? expiryRaw * 1000
+              : expiryRaw
+            : typeof expiryRaw === 'string'
+              ? Date.parse(expiryRaw)
+              : typeof json?.expiresInSeconds === 'number'
+                ? Date.now() + json.expiresInSeconds * 1000
+                : null;
+        setSignedToken(token);
+        setExpiresAtMs(expiryMs && !isNaN(expiryMs) ? expiryMs : null);
+        setNextRefreshMs(Date.now() + REFRESH_MS);
+        setStatus('signed');
+      } catch (err) {
+        if (cancelled) return;
+        console.warn('[SecurityQRModal] Signed QR token fetch failed:', err);
+        setSignedToken(null);
+        setExpiresAtMs(null);
+        setNextRefreshMs(null);
+        setStatus('unsigned');
+      }
+    }
 
+    setStatus('loading');
+    setSignedToken(null);
+    fetchSignedToken();
+    const refresh = setInterval(() => {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      fetchSignedToken();
+    }, REFRESH_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(refresh);
+    };
+  }, [visible, card, accessToken]);
+
+  // 1s tick for the live clock and honest countdown.
+  useEffect(() => {
+    if (!visible || !card) return;
+    setNowMs(Date.now());
+    const interval = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(interval);
   }, [visible, card]);
 
   if (!card) return null;
 
-  // Refreshing QR payload. NOTE: this is NOT signed or encrypted — it is
-  // plain JSON with a refresh timestamp, so it must never be presented as
-  // proof of identity. Venues should check it against their member list.
-  // (Server-signed rolling tokens are a separate, pending change.)
-  const timeBlock = Math.floor(tokenSeed / (TOTAL_TTL * 1000));
-  const qrPayload = JSON.stringify({
-    v: 'nascard_dynamic_v1',
+  const isSigned = status === 'signed' && !!signedToken;
+  // Static fallback payload: NOT signed or encrypted, plain JSON, no expiry.
+  // It must never be presented as proof of identity; venues should check it
+  // against their member list.
+  const unsignedPayload = JSON.stringify({
+    v: 'nascard_static_unsigned_v1',
     cid: card.id,
     cardId: card.id,
     type: card.cardType,
@@ -96,11 +180,17 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
     org: card.orgName || card.title,
     displayName: card.nameOnCard || card.title,
     ref: card.idNumber ? `***${card.idNumber.slice(-4)}` : '',
-    t: timeBlock,
-    expiresAt: tokenSeed + TOTAL_TTL * 1000,
   });
+  const qrPayload = isSigned ? (signedToken as string) : unsignedPayload;
 
-  const progressPercent = Math.max(0, Math.min(100, (timeLeft / TOTAL_TTL) * 100));
+  const countdownTargetMs = isSigned ? (expiresAtMs ?? nextRefreshMs) : null;
+  const timeLeft = countdownTargetMs
+    ? Math.max(0, Math.ceil((countdownTargetMs - nowMs) / 1000))
+    : 0;
+  const progressPercent = isSigned
+    ? Math.max(0, Math.min(100, (timeLeft / (REFRESH_MS / 1000)) * 100))
+    : 0;
+  const liveTime = new Date(nowMs);
   const topPad = Platform.OS === 'web' ? 20 : insets.top;
   const sweepTranslateX = sweepAnim.interpolate({
     inputRange: [0, 1],
@@ -120,7 +210,11 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
               <View>
                 <Text style={[styles.modalTitle, { color: colors.foreground }]}>Card QR Code</Text>
                 <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
-                  Refreshes every 60 seconds · not a verified pass
+                  {status === 'loading'
+                    ? 'Requesting a signed QR from the server…'
+                    : isSigned
+                      ? 'Server-signed · refreshes every 45 seconds'
+                      : 'Unsigned QR · not verified'}
                 </Text>
               </View>
             </View>
@@ -139,7 +233,13 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
           <View style={[styles.liveBadgeRow, { backgroundColor: colors.primary + '14', borderColor: colors.primary + '35' }]}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Animated.View style={[styles.pulseDot, { transform: [{ scale: pulseBadge }] }]} />
-              <Text style={[styles.liveBadgeText, { color: colors.primary }]}>LIVE — SHOW AT CHECK-IN</Text>
+              <Text style={[styles.liveBadgeText, { color: colors.primary }]}>
+                {isSigned
+                  ? 'SIGNED — SHOW AT CHECK-IN'
+                  : status === 'loading'
+                    ? 'LOADING SIGNED QR…'
+                    : 'UNSIGNED — NOT VERIFIED'}
+              </Text>
             </View>
             <Text style={[styles.liveClockText, { color: colors.foreground }]}>
               {liveTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
@@ -148,7 +248,15 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
 
           {/* QR Display Frame with Holographic Security Sweep */}
           <View style={[styles.qrContainer, { backgroundColor: '#FFFFFF', borderColor: colors.border }]}>
-            <QRCode value={qrPayload} size={210} color="#0F172A" backgroundColor="#FFFFFF" />
+            {status === 'loading' ? (
+              <View style={{ width: 210, height: 210, alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+                <Text style={{ color: '#0F172A', fontSize: 13, textAlign: 'center' }}>
+                  Requesting a signed QR from the server…
+                </Text>
+              </View>
+            ) : (
+              <QRCode value={qrPayload} size={210} color="#0F172A" backgroundColor="#FFFFFF" />
+            )}
             <View style={styles.logoWatermark}>
               <Ionicons name="shield-checkmark" size={20} color={colors.primary} />
             </View>
@@ -163,43 +271,69 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
             />
           </View>
 
-          {/* 60s Countdown Timer Bar */}
-          <View style={styles.timerSection}>
-            <View style={styles.timerRow}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Ionicons name="timer-outline" size={16} color={colors.primary} />
-                <Text style={[styles.timerLabel, { color: colors.foreground }]}>QR Refresh</Text>
+          {/* Countdown only for a signed token: to its server expiry when
+              provided, otherwise to the next 45s refresh. */}
+          {isSigned ? (
+            <View style={styles.timerSection}>
+              <View style={styles.timerRow}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="timer-outline" size={16} color={colors.primary} />
+                  <Text style={[styles.timerLabel, { color: colors.foreground }]}>
+                    {expiresAtMs ? 'Signed QR expires in' : 'QR refreshes in'}
+                  </Text>
+                </View>
+                <Text style={[styles.timerValue, { color: colors.primary }]}>{timeLeft}s</Text>
               </View>
-              <Text style={[styles.timerValue, { color: colors.primary }]}>{timeLeft}s</Text>
-            </View>
 
-            <View style={[styles.progressTrack, { backgroundColor: colors.muted }]}>
-              <View
-                style={[
-                  styles.progressFill,
-                  {
-                    width: `${progressPercent}%`,
-                    backgroundColor: timeLeft < 10 ? '#EF4444' : colors.primary,
-                  },
-                ]}
-              />
+              <View style={[styles.progressTrack, { backgroundColor: colors.muted }]}>
+                <View
+                  style={[
+                    styles.progressFill,
+                    {
+                      width: `${progressPercent}%`,
+                      backgroundColor: timeLeft < 10 ? '#EF4444' : colors.primary,
+                    },
+                  ]}
+                />
+              </View>
             </View>
-          </View>
+          ) : null}
 
           {/* Security Features List */}
           <View style={[styles.infoBox, { backgroundColor: colors.background, borderColor: colors.border }]}>
-            <View style={styles.infoRow}>
-              <Ionicons name="lock-closed" size={14} color="#10B981" />
-              <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
-                Only the card name and last 4 ID digits are in this QR
-              </Text>
-            </View>
-            <View style={styles.infoRow}>
-              <Ionicons name="refresh-circle" size={14} color={colors.primary} />
-              <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
-                Refreshes every 60s. This QR is not signed, so venues should verify against their member list
-              </Text>
-            </View>
+            {isSigned ? (
+              <>
+                <View style={styles.infoRow}>
+                  <Ionicons name="shield-checkmark" size={14} color="#10B981" />
+                  <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
+                    Signed by the nascard server for this pass and refreshed every 45 seconds
+                  </Text>
+                </View>
+                <View style={styles.infoRow}>
+                  <Ionicons name="refresh-circle" size={14} color={colors.primary} />
+                  <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
+                    Screenshots expire — show this live screen at check-in
+                  </Text>
+                </View>
+              </>
+            ) : (
+              <>
+                <View style={styles.infoRow}>
+                  <Ionicons name="alert-circle" size={14} color="#EF4444" />
+                  <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
+                    {status === 'loading'
+                      ? 'Waiting for a signed QR from the server. Until it arrives this QR is unsigned and not verified.'
+                      : 'This is a static unsigned QR. It is not verified and does not prove membership.'}
+                  </Text>
+                </View>
+                <View style={styles.infoRow}>
+                  <Ionicons name="lock-closed" size={14} color={colors.primary} />
+                  <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
+                    Only the card name and last 4 ID digits are in this QR. Venues should check it against their member list.
+                  </Text>
+                </View>
+              </>
+            )}
           </View>
 
           {/* Done Button */}

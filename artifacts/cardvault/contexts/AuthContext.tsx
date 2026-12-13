@@ -5,6 +5,9 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 interface AuthContextValue {
   user: User | null;
   session: Session | null;
+  // Supabase JWT for Authorization: Bearer headers on API calls. Null when
+  // signed out or Supabase is not configured in this build.
+  accessToken: string | null;
   isLoading: boolean;
   signUp: (email: string, password: string) => Promise<void>;
   signIn: (email: string, password: string) => Promise<void>;
@@ -83,7 +86,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, session, isLoading, signUp, signIn, signOut, isConfigured: isSupabaseConfigured }}>
+    <AuthContext.Provider value={{ user, session, accessToken: session?.access_token ?? null, isLoading, signUp, signIn, signOut, isConfigured: isSupabaseConfigured }}>
       {children}
     </AuthContext.Provider>
   );

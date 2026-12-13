@@ -82,6 +82,11 @@ export default function StaffScannerScreen() {
   }, [verificationResult]);
 
   const performVerify = async (token: string) => {
+    // The scanned token is passed to the server exactly as scanned —
+    // signed nq1. tokens are verified server-side. Nothing is parsed,
+    // decoded or accepted offline on this device: no connection or no
+    // server confirmation means no access.
+    if (!token) return;
     setIsVerifying(true);
     try {
       const res = await verifyMemberQR(token);
@@ -116,6 +121,16 @@ export default function StaffScannerScreen() {
 
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
   const isValid = verificationResult?.valid;
+  const reasonCode = (verificationResult?.reason || '').toUpperCase();
+  const isExpiredResult = !isValid && reasonCode.includes('EXPIRED');
+  const isRevokedResult = !isValid && reasonCode.includes('REVOKED');
+  const resultTitle = isValid
+    ? '✅  ACCESS GRANTED'
+    : isExpiredResult
+      ? '⏰  PASS EXPIRED — ACCESS DENIED'
+      : isRevokedResult
+        ? '🚫  PASS REVOKED — ACCESS DENIED'
+        : '🚫  ACCESS DENIED';
   const accentColor = isValid ? '#10B981' : '#EF4444';
   const bgTop = isValid ? '#022c22' : '#450a0a';
   const bgBot = isValid ? '#064E3B' : '#7F1D1D';
@@ -231,7 +246,7 @@ export default function StaffScannerScreen() {
                   <Ionicons name={isValid ? 'checkmark-circle' : 'close-circle'} size={52} color={accentColor} />
                 </Animated.View>
                 <Text style={[styles.resultStatusText, { color: accentColor }]}>
-                  {isValid ? '✅  ACCESS GRANTED' : '🚫  ACCESS DENIED'}
+                  {resultTitle}
                 </Text>
                 {verificationResult?.message ? (
                   <Text style={styles.resultMessage}>{verificationResult.message}</Text>
@@ -257,7 +272,9 @@ export default function StaffScannerScreen() {
                       <Text style={styles.memberName}>{member.memberName}</Text>
                       {org?.name ? <Text style={styles.memberOrg}>{org.name}</Text> : null}
                       <View style={[styles.statusPill, { backgroundColor: isValid ? '#10B981' : '#EF4444' }]}>
-                        <Text style={styles.statusPillText}>{(member.status || 'ACTIVE').toUpperCase()}</Text>
+                        <Text style={styles.statusPillText}>
+                          {(member.status || (isValid ? 'ACTIVE' : 'NOT VERIFIED')).toUpperCase()}
+                        </Text>
                       </View>
                     </View>
                   </View>
@@ -277,7 +294,9 @@ export default function StaffScannerScreen() {
 
                   <View style={styles.timestampRow}>
                     <Ionicons name="time-outline" size={13} color="rgba(255,255,255,0.5)" />
-                    <Text style={styles.timestampText}>Verified at {verifiedTime}</Text>
+                    <Text style={styles.timestampText}>
+                      {isValid ? 'Verified' : 'Checked'} at {verifiedTime}
+                    </Text>
                   </View>
                 </View>
               )}

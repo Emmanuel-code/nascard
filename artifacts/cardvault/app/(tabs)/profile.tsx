@@ -18,7 +18,6 @@ import {
 import { showCustomAlert } from '@/components/StyledAlert';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppTutorialModal } from '@/components/AppTutorialModal';
-import { VaultBackupModal } from '@/components/VaultBackupModal';
 import { PinPad } from '@/components/PinPad';
 import { useCards } from '@/contexts/CardContext';
 import { useProfile } from '@/contexts/ProfileContext';
@@ -46,20 +45,21 @@ export default function ProfileScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { profile, updateProfile } = useProfile();
-  const { cards } = useCards();
+  const { cards, vaultError } = useCards();
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
 
   const { isPro, proExpiresAt } = usePro();
   const [paywallVisible, setPaywallVisible] = useState(false);
   const [tutorialVisible, setTutorialVisible] = useState(false);
-  const [backupModalVisible, setBackupModalVisible] = useState(false);
 
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(profile.displayName);
   const [email, setEmail] = useState(profile.email);
 
-  // PIN setup flow state
+  // PIN setup flow state ('set' = create/confirm, 'verify-disable' =
+  // prove the current PIN before App Lock may be turned off)
   const [pinModalVisible, setPinModalVisible] = useState(false);
+  const [pinPurpose, setPinPurpose] = useState<'set' | 'verify-disable' | 'verify-remove'>('set');
   const [pinStep, setPinStep] = useState<PinFlowStep>('set');
   const [firstPin, setFirstPin] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
@@ -70,27 +70,51 @@ export default function ProfileScreen() {
     setEditing(false);
   };
 
+  // Turning App Lock OFF needs the same biometric/device confirmation as
+  // turning it on. Cancelling (or failing) leaves the current setting
+  // untouched — the Switch is controlled by profile.appLockEnabled, so it
+  // snaps back. Previously only enabling prompted, so anyone holding the
+  // unlocked phone could switch the lock off.
   const handleAppLockToggle = async (val: boolean) => {
     pauseAppLock(60000);
-    if (val && Platform.OS !== 'web') {
-      const LA = await getBiometrics();
-      if (!LA) { updateProfile({ appLockEnabled: true }); return; }
-      const enrolled = await LA.isEnrolledAsync();
-      if (!enrolled && !profile.pinHash) {
+    if (Platform.OS === 'web') return;
+    const LA = await getBiometrics();
+    if (!LA) {
+      if (val) {
+        updateProfile({ appLockEnabled: true });
+      } else {
+        // Fail closed: cannot verify who is disabling the lock.
+        Alert.alert(
+          'Cannot Verify',
+          'Device authentication is unavailable, so App Lock stays on.',
+        );
+      }
+      return;
+    }
+    const enrolled = await LA.isEnrolledAsync();
+    if (enrolled) {
+      const result = await LA.authenticateAsync({
+        promptMessage: val ? 'Confirm to enable App Lock' : 'Confirm to disable App Lock',
+        fallbackLabel: 'Use Passcode',
+        disableDeviceFallback: false,
+      });
+      if (!result.success) return; // cancelled/failed: setting unchanged
+    } else if (!profile.pinHash) {
+      if (val) {
         Alert.alert(
           'No Authentication Method',
           'Set up a PIN code below, or enroll Face ID / Touch ID in device settings first.',
         );
         return;
       }
-      if (enrolled) {
-        const result = await LA.authenticateAsync({
-          promptMessage: 'Confirm to enable App Lock',
-          fallbackLabel: 'Use Passcode',
-          disableDeviceFallback: false,
-        });
-        if (!result.success) return;
-      }
+      // Lock is on but no auth method exists anymore: allow turning it off,
+      // otherwise the user could be locked out for good.
+    } else if (!val) {
+      // No biometrics enrolled, but a PIN is set: prove the PIN first.
+      setPinPurpose('verify-disable');
+      setPinError(null);
+      setPinModalVisible(true);
+      return;
     }
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     updateProfile({ appLockEnabled: val });
@@ -113,6 +137,7 @@ export default function ProfileScreen() {
   };
 
   const openPinSetup = () => {
+    setPinPurpose('set');
     setPinStep('set');
     setFirstPin('');
     setPinError(null);
@@ -120,20 +145,34 @@ export default function ProfileScreen() {
   };
 
   const handleRemovePin = () => {
-    Alert.alert('Remove PIN', 'Are you sure you want to remove your PIN code?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Remove',
-        style: 'destructive',
-        onPress: async () => {
-          await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-          updateProfile({ pinHash: undefined });
-        },
-      },
-    ]);
+    // Removing the PIN needs proof of the current PIN, same as disabling
+    // App Lock — anyone holding the unlocked phone must not strip it.
+    setPinPurpose('verify-remove');
+    setPinError(null);
+    setPinModalVisible(true);
   };
 
   const handlePinSet = useCallback(async (pin: string) => {
+    if (pinPurpose === 'verify-disable' || pinPurpose === 'verify-remove') {
+      const hash = await hashPin(pin);
+      if (hash !== profile.pinHash) {
+        setPinError(
+          pinPurpose === 'verify-remove'
+            ? 'Incorrect PIN. PIN was not removed.'
+            : 'Incorrect PIN. App Lock stays on.',
+        );
+        return;
+      }
+      if (pinPurpose === 'verify-remove') {
+        updateProfile({ pinHash: undefined, appLockEnabled: false });
+      } else {
+        updateProfile({ appLockEnabled: false });
+      }
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setPinModalVisible(false);
+      setPinPurpose('set');
+      return;
+    }
     if (pinStep === 'set') {
       setFirstPin(pin);
       setPinStep('confirm');
@@ -150,7 +189,7 @@ export default function ProfileScreen() {
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setPinModalVisible(false);
     }
-  }, [pinStep, firstPin, updateProfile]);
+  }, [pinPurpose, pinStep, firstPin, profile.pinHash, updateProfile]);
 
   const totalCards = cards.length;
   const personalCards = cards.filter((c) => c.profileId === 'personal').length;
@@ -174,6 +213,16 @@ export default function ProfileScreen() {
         showsVerticalScrollIndicator={false}
       >
         <Text style={[styles.heading, { color: colors.foreground }]}>Profile</Text>
+
+        {vaultError ? (
+          <View style={[styles.proBanner, { backgroundColor: '#FEF2F2', borderColor: '#FECACA' }]}>
+            <Text style={styles.proEmoji}>⚠️</Text>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.proTitle, { color: '#B91C1C' }]}>Vault problem</Text>
+              <Text style={{ color: '#7F1D1D', fontSize: 13 }}>{vaultError}</Text>
+            </View>
+          </View>
+        ) : null}
 
         {/* Pro status banner */}
         {isPro ? (
@@ -478,7 +527,7 @@ export default function ProfileScreen() {
           <TouchableOpacity
             accessibilityLabel="Open backup and restore"
             accessibilityRole="button"
-            onPress={() => setBackupModalVisible(true)}
+            onPress={() => router.push('/backup' as any)}
             style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
             activeOpacity={0.7}
           >
@@ -705,15 +754,28 @@ export default function ProfileScreen() {
             <Ionicons name="close" size={18} color={colors.foreground} />
           </TouchableOpacity>
 
+          {pinError ? (
+            <Text style={{ color: colors.expired, fontFamily: 'Inter_500Medium', marginBottom: 12 }}>
+              {pinError}
+            </Text>
+          ) : null}
           <PinPad
-            title={pinStep === 'set' ? 'Set your PIN' : 'Confirm your PIN'}
+            title={
+              pinPurpose === 'verify-disable'
+                ? 'Enter your PIN'
+                : pinStep === 'set'
+                  ? 'Set your PIN'
+                  : 'Confirm your PIN'
+            }
             subtitle={
-              pinStep === 'set'
-                ? 'Choose a 6-digit PIN to unlock the app'
-                : 'Enter the same PIN again to confirm'
+              pinPurpose === 'verify-disable'
+                ? 'Confirm your PIN to turn App Lock off'
+                : pinStep === 'set'
+                  ? 'Choose a 6-digit PIN to unlock the app'
+                  : 'Enter the same PIN again to confirm'
             }
             onComplete={handlePinSet}
-            onCancel={() => setPinModalVisible(false)}
+            onCancel={() => { setPinModalVisible(false); setPinPurpose('set'); }}
           />
         </View>
       </Modal>
@@ -721,10 +783,6 @@ export default function ProfileScreen() {
       <AppTutorialModal
         visible={tutorialVisible}
         onClose={() => setTutorialVisible(false)}
-      />
-      <VaultBackupModal
-        visible={backupModalVisible}
-        onClose={() => setBackupModalVisible(false)}
       />
     </View>
   );

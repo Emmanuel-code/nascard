@@ -26,6 +26,7 @@ import { WalletCard3D } from '@/components/WalletCard3D';
 import { useCards } from '@/contexts/CardContext';
 import { useColors } from '@/hooks/useColors';
 import type { SharedCardPayload } from '@/app/share/[token]';
+import { createShareLink, revokeShareLink } from '@/lib/shareLinks';
 import type { Card } from '@/types/card';
 import { formatExpiry, getDaysUntilExpiry, getExpiryStatus } from '@/types/card';
 
@@ -46,19 +47,26 @@ const PROFILE_LABELS: Record<string, string> = {
   student: 'Student',
 };
 
-function buildShareToken(payload: SharedCardPayload): string {
-  return btoa(JSON.stringify(payload));
-}
-
+// Share links are created on the server (see @/lib/shareLinks) with an
+// expiry and a revoke secret. The old permanent token — the whole card
+// payload base64-encoded into the URL, valid forever — is gone; legacy
+// links are rejected by the share screen.
 function buildShareUrl(token: string): string {
+  const safeToken = encodeURIComponent(token);
   if (typeof window !== 'undefined') {
     const origin = window.location.origin;
-    return `${origin}/share/${token}`;
+    return `${origin}/share/${safeToken}`;
   }
   const domain = process.env.EXPO_PUBLIC_DOMAIN;
-  if (domain) return `https://${domain}/share/${token}`;
-  return `nascard://share/${token}`;
+  if (domain) return `https://${domain}/share/${safeToken}`;
+  return `nascard://share/${safeToken}`;
 }
+
+const SHARE_EXPIRY_OPTIONS = [
+  { label: '1 hour', hours: 1 },
+  { label: '24 hours', hours: 24 },
+  { label: '3 days', hours: 72 },
+];
 
 export default function CardDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -74,6 +82,17 @@ export default function CardDetailScreen() {
   const [securityQrVisible, setSecurityQrVisible] = useState(false);
   const [fullImageModalVisible, setFullImageModalVisible] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [shareHours, setShareHours] = useState(24);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+  // Kept in state while this screen is open so the link can be revoked.
+  // The revoke secret is never put in the shared URL.
+  const [shareLink, setShareLink] = useState<{
+    token: string;
+    expiresAt: string;
+    revokeSecret: string;
+    url: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!getCard(id ?? '') && id) {
@@ -111,8 +130,9 @@ export default function CardDetailScreen() {
 
   const images = [card.frontImageUri, card.backImageUri].filter(Boolean) as string[];
 
+  // Minimal payload only: no image URIs, no notes, no barcode value.
   const sharePayload: SharedCardPayload = {
-    v: 1,
+    v: 2,
     title: card.title,
     nameOnCard: card.nameOnCard,
     idNumber: card.idNumber,
@@ -120,34 +140,79 @@ export default function CardDetailScreen() {
     cardType: card.cardType,
     sharedAt: Date.now(),
   };
-  const shareToken = buildShareToken(sharePayload);
-  const shareUrl = buildShareUrl(shareToken);
 
   const handleShare = async () => {
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    if (Platform.OS !== 'web') {
-      try {
-        const Sharing = await import('expo-sharing');
-        const canShare = await Sharing.isAvailableAsync();
-        if (canShare) {
-          await Sharing.shareAsync(shareUrl, { dialogTitle: `Share ${card.title}` });
-          return;
-        }
-      } catch { }
-    }
+    setShareError(null);
     setShareModalVisible(true);
   };
 
+  const handleCreateShareLink = async () => {
+    if (shareBusy) return;
+    setShareBusy(true);
+    setShareError(null);
+    try {
+      const created = await createShareLink(sharePayload, shareHours);
+      if (!created?.token || !created?.revokeSecret) {
+        throw new Error('The server did not return a share link. Nothing was shared.');
+      }
+      setShareLink({
+        token: created.token,
+        expiresAt: created.expiresAt,
+        revokeSecret: created.revokeSecret,
+        url: buildShareUrl(created.token),
+      });
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch (e: any) {
+      // No offline/permanent fallback: if the server cannot create an
+      // expiring link, nothing is shared.
+      setShareError(e?.message || 'Could not create a share link. Nothing was shared — check your connection and try again.');
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const handleRevokeShareLink = async () => {
+    if (!shareLink || shareBusy) return;
+    setShareBusy(true);
+    setShareError(null);
+    try {
+      await revokeShareLink(shareLink.token, shareLink.revokeSecret);
+      setShareLink(null);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      showCustomAlert('Link Revoked', 'That share link no longer works.', [{ text: 'OK' }], { type: 'success', icon: 'checkmark-circle' });
+    } catch (e: any) {
+      setShareError(e?.message || 'Could not revoke the link. It may still work until it expires — try again.');
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const handleShareLinkNative = async () => {
+    if (!shareLink) return;
+    try {
+      const { Share } = await import('react-native');
+      await Share.share({
+        title: `Share ${card.title}`,
+        message: `${card.title} on nascard (link expires ${new Date(shareLink.expiresAt).toLocaleString()}): ${shareLink.url}`,
+      });
+    } catch {
+      // Share sheet dismissed — the link stays visible in the modal.
+    }
+  };
+
   const handleCopyLink = async () => {
+    if (!shareLink) return;
     try {
       if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard) {
-        await navigator.clipboard.writeText(shareUrl);
+        await navigator.clipboard.writeText(shareLink.url);
       } else {
         const Clipboard = await import('expo-clipboard');
-        await Clipboard.setStringAsync(shareUrl);
+        await Clipboard.setStringAsync(shareLink.url);
       }
     } catch {
-      // fallback: show link so user can copy manually
+      // fallback: link is shown in the modal so user can copy manually
+      return;
     }
     setCopied(true);
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -496,47 +561,132 @@ export default function CardDetailScreen() {
 
           <Text style={[styles.modalTitle, { color: colors.foreground }]}>Share Card</Text>
           <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
-            Anyone with this link can view a read-only version of your card. No images are shared.
+            Creates an expiring link on the nascard server. Anyone with the link can view this
+            card's name, ID number and expiry until it expires or you revoke it. No images or
+            notes are shared.
           </Text>
 
-          {/* QR code of the share URL */}
-          <View style={[styles.shareQrWrap, { borderColor: colors.border }]}>
-            <QRCode
-              value={shareUrl}
-              size={180}
-              color={colors.foreground}
-              backgroundColor={colors.card}
-            />
-          </View>
-
-          {/* Link row */}
-          <View style={[styles.linkRow, { backgroundColor: colors.background, borderColor: colors.border }]}>
-            <Text
-              style={[styles.linkText, { color: colors.mutedForeground }]}
-              numberOfLines={1}
-              ellipsizeMode="middle"
-            >
-              {shareUrl}
+          {shareError ? (
+            <Text style={{ color: colors.expired, fontSize: 13, fontFamily: 'Inter_500Medium', textAlign: 'center' }}>
+              {shareError}
             </Text>
-          </View>
+          ) : null}
 
-          <TouchableOpacity
-            onPress={handleCopyLink}
-            style={[
-              styles.copyBtn,
-              { backgroundColor: copied ? colors.verified : colors.primary },
-            ]}
-            activeOpacity={0.85}
-          >
-            <Ionicons
-              name={copied ? 'checkmark' : 'copy-outline'}
-              size={18}
-              color={copied ? '#fff' : colors.primaryForeground}
-            />
-            <Text style={[styles.copyBtnText, { color: copied ? '#fff' : colors.primaryForeground }]}>
-              {copied ? 'Copied!' : 'Copy Link'}
-            </Text>
-          </TouchableOpacity>
+          {!shareLink ? (
+            <>
+              <View style={{ flexDirection: 'row', gap: 8, justifyContent: 'center' }}>
+                {SHARE_EXPIRY_OPTIONS.map((opt) => (
+                  <TouchableOpacity
+                    key={opt.hours}
+                    onPress={() => setShareHours(opt.hours)}
+                    accessibilityLabel={`Link expires in ${opt.label}`}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected: shareHours === opt.hours }}
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingVertical: 8,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: shareHours === opt.hours ? colors.primary : colors.border,
+                      backgroundColor: shareHours === opt.hours ? colors.primary : colors.background,
+                    }}
+                  >
+                    <Text style={{
+                      fontSize: 13,
+                      fontFamily: 'Inter_600SemiBold',
+                      color: shareHours === opt.hours ? colors.primaryForeground : colors.foreground,
+                    }}>
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              <TouchableOpacity
+                onPress={handleCreateShareLink}
+                disabled={shareBusy}
+                accessibilityLabel="Create expiring share link"
+                accessibilityRole="button"
+                style={[styles.copyBtn, { backgroundColor: colors.primary, opacity: shareBusy ? 0.6 : 1 }]}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="link-outline" size={18} color={colors.primaryForeground} />
+                <Text style={[styles.copyBtnText, { color: colors.primaryForeground }]}>
+                  {shareBusy ? 'Creating…' : 'Create Share Link'}
+                </Text>
+              </TouchableOpacity>
+            </>
+          ) : (
+            <>
+              <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+                Expires {new Date(shareLink.expiresAt).toLocaleString()}
+              </Text>
+              {/* QR code of the share URL */}
+              <View style={[styles.shareQrWrap, { borderColor: colors.border }]}>
+                <QRCode
+                  value={shareLink.url}
+                  size={180}
+                  color={colors.foreground}
+                  backgroundColor={colors.card}
+                />
+              </View>
+
+              {/* Link row */}
+              <View style={[styles.linkRow, { backgroundColor: colors.background, borderColor: colors.border }]}>
+                <Text
+                  style={[styles.linkText, { color: colors.mutedForeground }]}
+                  numberOfLines={1}
+                  ellipsizeMode="middle"
+                >
+                  {shareLink.url}
+                </Text>
+              </View>
+
+              <TouchableOpacity
+                onPress={handleCopyLink}
+                accessibilityLabel="Copy share link"
+                accessibilityRole="button"
+                style={[
+                  styles.copyBtn,
+                  { backgroundColor: copied ? colors.verified : colors.primary },
+                ]}
+                activeOpacity={0.85}
+              >
+                <Ionicons
+                  name={copied ? 'checkmark' : 'copy-outline'}
+                  size={18}
+                  color={copied ? '#fff' : colors.primaryForeground}
+                />
+                <Text style={[styles.copyBtnText, { color: copied ? '#fff' : colors.primaryForeground }]}>
+                  {copied ? 'Copied!' : 'Copy Link'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={handleShareLinkNative}
+                accessibilityLabel="Share link with another app"
+                accessibilityRole="button"
+                style={[styles.copyBtn, { backgroundColor: colors.background, borderWidth: 1, borderColor: colors.border }]}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="share-outline" size={18} color={colors.foreground} />
+                <Text style={[styles.copyBtnText, { color: colors.foreground }]}>Share…</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={handleRevokeShareLink}
+                disabled={shareBusy}
+                accessibilityLabel="Revoke this share link"
+                accessibilityRole="button"
+                style={[styles.copyBtn, { backgroundColor: colors.expired, opacity: shareBusy ? 0.6 : 1 }]}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="ban-outline" size={18} color="#fff" />
+                <Text style={[styles.copyBtnText, { color: '#fff' }]}>
+                  {shareBusy ? 'Revoking…' : 'Revoke Link'}
+                </Text>
+              </TouchableOpacity>
+            </>
+          )}
 
           <TouchableOpacity onPress={() => setShareModalVisible(false)} style={styles.dismissBtn}>
             <Text style={[styles.dismissText, { color: colors.mutedForeground }]}>Dismiss</Text>

@@ -4,12 +4,14 @@ import crypto from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabase";
 import {
+  authenticateSupabaseJwt,
   constantTimeEqual,
   createRateLimiter,
   hashManagerPin,
   isWeakPin,
   requireDangerousRoutesEnabled,
   requireManagerPin,
+  verifyManagerPinAgainstStored,
 } from "../middlewares/auth";
 
 /**
@@ -30,6 +32,21 @@ import {
  *   extends it.
  * - Public read / join / checkout stay open so the installed app keeps
  *   working; manager surfaces are the ones that gained auth.
+ *
+ * Phase 2 (2026-12-13, see docs/PHASE2-DEPLOY.md):
+ * - Staged Supabase-JWT org ownership (MANAGER_AUTH_MODE=dual|jwt,
+ *   POST /organizations/:id/claim-ownership).
+ * - payments ledger: every successful pro/org/member grant (verify or
+ *   webhook) claims its Paystack reference in `payments` (unique
+ *   paystack_reference). Duplicate = replay handling, never a second
+ *   grant. Missing table pre-migration: loud log + legacy replay checks
+ *   still apply, unless PAYMENTS_LEDGER_REQUIRED=true (then fail 503).
+ * - Org tier expiry (tier_expires_at; expired paid tier reads/enforces
+ *   as starter). Legacy paid rows with no expiry are grandfathered.
+ * - Signed 60s rolling QR (nq1.*) with static-token dual-accept until
+ *   STATIC_QR_REVOKED=true.
+ * - Expiring, revocable share links (hashed tokens, whitelisted payload).
+ * - Manager PIN reset via email OTP (Resend; honest 503 if unconfigured).
  */
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -74,6 +91,8 @@ export interface Organization {
   membershipFeeInterval: "one_time" | "monthly" | "yearly" | "free";
   membershipFeeDescription: string;
   tier: "starter" | "pro" | "enterprise";
+  tierExpiresAt?: string | null;
+  managerUserId?: string | null;
   billingCycle?: "monthly" | "yearly";
   requirePhoto?: boolean;
   idGenerationMode?: "member_provided" | "auto_generated";
@@ -287,6 +306,9 @@ function mapOrgFromDB(row: any): Organization {
     membershipFeeInterval: row.membership_fee_interval,
     membershipFeeDescription: row.membership_fee_description ?? "",
     tier: row.tier,
+    // Absent pre-migration (select * simply omits the columns).
+    tierExpiresAt: row.tier_expires_at ?? null,
+    managerUserId: row.manager_user_id ?? null,
     billingCycle: row.billing_cycle,
     requirePhoto: row.require_photo,
     idGenerationMode: row.id_generation_mode,
@@ -323,6 +345,10 @@ function mapOrgToDB(org: Organization): any {
     membership_fee_interval: org.membershipFeeInterval,
     membership_fee_description: org.membershipFeeDescription,
     tier: org.tier,
+    // undefined values are dropped by JSON serialization, so org
+    // creation still works before the phase-2 migration is applied.
+    tier_expires_at: org.tierExpiresAt ?? undefined,
+    manager_user_id: org.managerUserId ?? undefined,
     billing_cycle: org.billingCycle,
     require_photo: org.requirePhoto,
     id_generation_mode: org.idGenerationMode,
@@ -377,6 +403,29 @@ function mapMemberToDB(member: OrgMember): any {
   };
 }
 
+// ─── Org tier expiry (phase 2) ────────────────────────────────────────────────
+
+/**
+ * Effective tier: a paid tier whose tier_expires_at has passed reads and
+ * enforces as starter everywhere (DTOs, member limit, join). A paid tier
+ * with NO expiry (legacy row granted before phase 2, or pre-migration)
+ * is grandfathered — it does not silently downgrade a paying org; set
+ * tier_expires_at for those rows manually (see PHASE2-DEPLOY.md).
+ */
+function effectiveTier(org: Organization): Organization["tier"] {
+  if (org.tier === "starter") return "starter";
+  if (org.tierExpiresAt && new Date(org.tierExpiresAt).getTime() <= Date.now()) {
+    return "starter";
+  }
+  return org.tier;
+}
+
+function effectiveMemberLimit(org: Organization): number {
+  return TIER_MEMBER_LIMITS[effectiveTier(org)];
+}
+
+const ORG_TIER_DURATION_DAYS = { monthly: 30, yearly: 365 } as const;
+
 // ─── DTOs (what leaves the server) ────────────────────────────────────────────
 
 /**
@@ -401,11 +450,13 @@ function publicOrgDTO(org: Organization) {
     membershipFee: org.membershipFee,
     membershipFeeInterval: org.membershipFeeInterval,
     membershipFeeDescription: org.membershipFeeDescription,
-    tier: org.tier,
+    // Effective (expiry-aware) tier/limit, never the raw stored values.
+    tier: effectiveTier(org),
+    tierExpiresAt: org.tierExpiresAt ?? null,
     billingCycle: org.billingCycle,
     requirePhoto: org.requirePhoto,
     idGenerationMode: org.idGenerationMode,
-    memberLimit: org.memberLimit,
+    memberLimit: effectiveMemberLimit(org),
     activeMemberCount: org.activeMemberCount,
     inviteCode: org.inviteCode,
     createdAt: org.createdAt,
@@ -422,6 +473,7 @@ function managerOrgDTO(org: Organization) {
     ...publicOrgDTO(org),
     managerName: org.managerName,
     managerEmail: org.managerEmail,
+    ownershipClaimed: Boolean(org.managerUserId),
     totalGrossRevenue: org.totalGrossRevenue,
     platformFeeCollected: org.platformFeeCollected,
     netBalance: org.netBalance,
@@ -571,6 +623,7 @@ function issueCard(org: Organization, member: OrgMember) {
     logoUri: org.logoUri || null,
     customFields: member.customFieldsData,
     verificationToken: member.verificationToken,
+    memberId: member.id,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -731,6 +784,126 @@ async function referenceUsedElsewhere(
   return false;
 }
 
+// ─── Payments ledger (phase 2) ────────────────────────────────────────────────
+//
+// Every successful grant (pro / org / member, via verify endpoint or the
+// signed webhook — both funnel through the grant functions below) first
+// claims its Paystack reference in `payments`, whose paystack_reference
+// is UNIQUE. Outcomes:
+// - "recorded": first claim; proceed with the grant.
+// - "duplicate-same": same reference + same kind/identity. This is the
+//   normal verify-polling / webhook+verify race, or a retry after a
+//   crash between claim and grant. Proceed: the grant functions are
+//   idempotent for the same grant and never extend it twice.
+// - "duplicate-different": reference already claimed for another
+//   kind/email/org. Replay across products/identities: reject 409.
+// - "unavailable": table missing (pre-migration) or insert failed.
+//   Fail-safe decision: by default the grant CONTINUES under the legacy
+//   replay checks (pro_subscriptions.reference, org_members.
+//   paystack_reference, org-plan ledger) with a loud log, so deploying
+//   code before the migration cannot take payments down. Once the
+//   migration is verified, set PAYMENTS_LEDGER_REQUIRED=true to make a
+//   missing/unwritable ledger fail closed (503, no grant).
+
+type PaymentKind = "pro" | "org" | "member";
+type PaymentClaim = "recorded" | "duplicate-same" | "duplicate-different" | "unavailable";
+
+function paymentsLedgerRequired(): boolean {
+  return process.env.PAYMENTS_LEDGER_REQUIRED === "true";
+}
+
+function isMissingTableError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  return (
+    error.code === "42P01" || // postgres undefined_table
+    error.code === "42703" || // postgres undefined_column
+    error.code === "PGRST204" || // PostgREST: column not in schema cache
+    error.code === "PGRST205" || // PostgREST: table not in schema cache
+    /could not find the (table|column)|relation .* does not exist|column .* does not exist/i.test(
+      error.message ?? "",
+    )
+  );
+}
+
+async function claimPaymentReference(input: {
+  reference: string;
+  kind: PaymentKind;
+  amountPesewas: number;
+  email: string;
+  orgId?: string;
+  metadata?: Record<string, unknown>;
+}): Promise<PaymentClaim> {
+  const { error } = await db.from("payments").insert({
+    paystack_reference: input.reference,
+    kind: input.kind,
+    amount_pesewas: input.amountPesewas,
+    currency: "GHS",
+    email: input.email,
+    org_id: input.orgId ?? null,
+    status: "successful",
+    metadata: input.metadata ?? {},
+  });
+  if (!error) return "recorded";
+
+  if (error.code === "23505") {
+    // Unique violation: someone claimed this reference first. Same grant
+    // or replay? Compare the stored identity.
+    const { data: existing } = await db
+      .from("payments")
+      .select("kind, email, org_id")
+      .eq("paystack_reference", input.reference)
+      .maybeSingle();
+    if (
+      existing &&
+      existing.kind === input.kind &&
+      normalizeEmail(existing.email) === input.email &&
+      (existing.org_id ?? null) === (input.orgId ?? null)
+    ) {
+      return "duplicate-same";
+    }
+    console.warn(
+      `[PAYMENTS] Reference replay rejected: already claimed for a different grant (kind=${input.kind}).`,
+    );
+    return "duplicate-different";
+  }
+
+  console.error(
+    isMissingTableError(error)
+      ? "[PAYMENTS] payments table missing — apply supabase/migrations/20261213000000_phase2.sql. " +
+          (paymentsLedgerRequired()
+            ? "PAYMENTS_LEDGER_REQUIRED=true: grant will be refused."
+            : "Continuing under legacy replay checks only.")
+      : `[PAYMENTS] Ledger insert failed (code=${error.code ?? "unknown"}). ` +
+          (paymentsLedgerRequired()
+            ? "PAYMENTS_LEDGER_REQUIRED=true: grant will be refused."
+            : "Continuing under legacy replay checks only."),
+  );
+  return "unavailable";
+}
+
+/** Map a claim outcome to a GrantResult rejection, or null to proceed. */
+function paymentClaimRejection(claim: PaymentClaim): GrantResult | null {
+  if (claim === "duplicate-different") {
+    return {
+      ok: false,
+      status: 409,
+      body: { valid: false, isPro: false, error: "This payment reference has already been used." },
+    };
+  }
+  if (claim === "unavailable" && paymentsLedgerRequired()) {
+    return {
+      ok: false,
+      status: 503,
+      body: {
+        valid: false,
+        isPro: false,
+        error: "Payment ledger is unavailable; activation paused. Please contact support with your reference.",
+      },
+    };
+  }
+  return null;
+}
+
 // ─── Payment grants (shared by verify endpoints and the webhook) ─────────────
 
 type GrantResult =
@@ -808,6 +981,17 @@ async function grantProSubscription(
     };
   }
 
+  const claimRejection = paymentClaimRejection(
+    await claimPaymentReference({
+      reference,
+      kind: "pro",
+      amountPesewas,
+      email,
+      metadata: { billing_cycle: billingCycle },
+    }),
+  );
+  if (claimRejection) return claimRejection;
+
   // Renewal with a fresh reference extends from the current expiry.
   const { data: existing } = await db
     .from("pro_subscriptions")
@@ -846,12 +1030,12 @@ async function grantProSubscription(
 
 /**
  * Apply a paid org tier for an already-validated transaction. The
- * reference is recorded in the org-plan ledger (payout_history JSON,
- * filtered from DTOs) so replay can be detected until a payments table
- * with a unique reference index exists. Replay for the same org+tier is
- * idempotent; replay anywhere else is rejected. Note the schema has no
- * org-tier expiry column, so tier does not auto-expire yet — that needs
- * a migration (see residual risks).
+ * reference is claimed in the payments ledger (unique) and also kept in
+ * the org-plan payout_history ledger as a pre-migration fallback.
+ * Replay for the same org+tier is idempotent; replay anywhere else is
+ * rejected. Sets tier_expires_at (monthly +30d, yearly +365d, extending
+ * from the current expiry on a same-tier renewal); effectiveTier()
+ * downgrades an expired paid tier to starter.
  */
 async function grantOrgTier(
   org: Organization,
@@ -859,6 +1043,7 @@ async function grantOrgTier(
   billingCycle: "monthly" | "yearly",
   reference: string,
   amountPesewas: number,
+  email: string,
 ): Promise<GrantResult> {
   const { data: allOrgs } = await db.from("organizations").select("id, payout_history, tier");
   for (const row of allOrgs ?? []) {
@@ -892,6 +1077,18 @@ async function grantOrgTier(
     };
   }
 
+  const claimRejection = paymentClaimRejection(
+    await claimPaymentReference({
+      reference,
+      kind: "org",
+      amountPesewas,
+      email,
+      orgId: org.id,
+      metadata: { tier, billing_cycle: billingCycle },
+    }),
+  );
+  if (claimRejection) return claimRejection;
+
   const ledgerEntry: OrganizationPayoutRecord = {
     id: randomId("orgplan"),
     amount: amountPesewas / 100,
@@ -902,15 +1099,35 @@ async function grantOrgTier(
     requestedAt: new Date().toISOString(),
     reference,
   };
-  const { error } = await db
+  // Expiry: renewing the same still-active tier extends from its
+  // current expiry; any other grant starts from now.
+  const durationMs = ORG_TIER_DURATION_DAYS[billingCycle] * 24 * 60 * 60 * 1000;
+  const currentExpiryMs = org.tierExpiresAt ? new Date(org.tierExpiresAt).getTime() : NaN;
+  const baseMs =
+    org.tier === tier && Number.isFinite(currentExpiryMs) && currentExpiryMs > Date.now()
+      ? currentExpiryMs
+      : Date.now();
+  const tierExpiresAt = new Date(baseMs + durationMs).toISOString();
+
+  const tierUpdate = {
+    tier,
+    member_limit: TIER_MEMBER_LIMITS[tier],
+    billing_cycle: billingCycle,
+    payout_history: [ledgerEntry, ...(org.payoutHistory ?? [])],
+  };
+  let { error } = await db
     .from("organizations")
-    .update({
-      tier,
-      member_limit: TIER_MEMBER_LIMITS[tier],
-      billing_cycle: billingCycle,
-      payout_history: [ledgerEntry, ...(org.payoutHistory ?? [])],
-    })
+    .update({ ...tierUpdate, tier_expires_at: tierExpiresAt })
     .eq("id", org.id);
+  if (error && isMissingTableError(error)) {
+    // Pre-migration: tier_expires_at column absent. Grant the tier (the
+    // payment is real) but log loudly — expiry cannot be enforced
+    // until the migration lands.
+    console.error(
+      "[ORG] tier_expires_at column missing — apply phase2 migration; org tier granted without expiry.",
+    );
+    ({ error } = await db.from("organizations").update(tierUpdate).eq("id", org.id));
+  }
   if (error) {
     return {
       ok: false,
@@ -973,11 +1190,30 @@ async function processSuccessfulMemberPayment(
   }
 
   const activeCount = await countActiveMembers(org.id);
-  if (activeCount >= org.memberLimit) {
+  if (activeCount >= effectiveMemberLimit(org)) {
     return {
       ok: false,
       status: 409,
       error: "This organization has reached its member limit. Please contact the organization about your payment.",
+    };
+  }
+
+  const claim = await claimPaymentReference({
+    reference,
+    kind: "member",
+    amountPesewas,
+    email: memberEmail,
+    orgId: org.id,
+    metadata: { fee_interval: org.membershipFeeInterval },
+  });
+  if (claim === "duplicate-different") {
+    return { ok: false, status: 409, error: "This payment reference has already been used." };
+  }
+  if (claim === "unavailable" && paymentsLedgerRequired()) {
+    return {
+      ok: false,
+      status: 503,
+      error: "Payment ledger is unavailable; pass issuance paused. Please contact support with your reference.",
     };
   }
 
@@ -1001,6 +1237,12 @@ async function processSuccessfulMemberPayment(
   if (insertError) {
     return { ok: false, status: 500, error: "Payment verified but pass issuance failed. Please contact support with your reference." };
   }
+
+  // Best-effort ledger back-link (no-op pre-migration).
+  await db
+    .from("payments")
+    .update({ member_id: member.id })
+    .eq("paystack_reference", reference);
 
   const gross = amountPesewas / 100;
   const platformFee = Math.round(gross * 0.03 * 100) / 100;
@@ -1050,6 +1292,13 @@ const managerRateLimit = createRateLimiter({
   windowMs: 15 * 60_000,
   max: 60,
   message: "Too many manager requests. Please wait and try again.",
+});
+const qrTokenRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 240 });
+const shareLinkRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 60 });
+const pinResetRateLimit = createRateLimiter({
+  windowMs: 60 * 60_000,
+  max: 10,
+  message: "Too many PIN reset requests. Please wait and try again.",
 });
 
 // Create new organization. Tier is ALWAYS forced to starter server-side;
@@ -1602,7 +1851,7 @@ router.post(
         res.status(400).json({ error: "Organization membership fee is invalid." });
         return;
       }
-      if ((await countActiveMembers(org.id)) >= org.memberLimit) {
+      if ((await countActiveMembers(org.id)) >= effectiveMemberLimit(org)) {
         res.status(409).json({ error: "This organization has reached its member limit." });
         return;
       }
@@ -1688,10 +1937,20 @@ router.post(
       return;
     }
 
-    const { error } = await db
+    let { error } = await db
       .from("organizations")
-      .update({ tier: "starter", member_limit: TIER_MEMBER_LIMITS.starter })
+      .update({
+        tier: "starter",
+        member_limit: TIER_MEMBER_LIMITS.starter,
+        tier_expires_at: null,
+      })
       .eq("id", org.id);
+    if (error && isMissingTableError(error)) {
+      ({ error } = await db
+        .from("organizations")
+        .update({ tier: "starter", member_limit: TIER_MEMBER_LIMITS.starter })
+        .eq("id", org.id));
+    }
     if (error) {
       res.status(500).json({ error: "Failed to update organization tier" });
       return;
@@ -1767,7 +2026,7 @@ router.post(
         return;
       }
 
-      const grant = await grantOrgTier(org, tier, billingCycle, reference, expectedAmount);
+      const grant = await grantOrgTier(org, tier, billingCycle, reference, expectedAmount, metadataEmail);
       res.status(grant.status).json(grant.body);
     } catch {
       res.status(500).json({ valid: false, error: "Internal server error during org upgrade." });
@@ -1868,7 +2127,7 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
       if (org && (tier === "pro" || tier === "enterprise") && isValidEmail(email)) {
         const expectedAmount = ORG_PRICE_PESEWAS[tier][billingCycle];
         if (!validatePaystackTx(tx, { reference, amountPesewas: expectedAmount, email })) {
-          await grantOrgTier(org, tier, billingCycle, reference, expectedAmount);
+          await grantOrgTier(org, tier, billingCycle, reference, expectedAmount, email);
         } else {
           console.warn("[WEBHOOK] Org plan binding mismatch; not granted.");
         }
@@ -2040,7 +2299,7 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
       return;
     }
 
-    if (existingMembers.length >= org.memberLimit) {
+    if (existingMembers.length >= effectiveMemberLimit(org)) {
       res.status(409).json({
         error: "This organization has reached its member limit.",
         code: "MEMBER_LIMIT_REACHED",
@@ -2137,9 +2396,9 @@ router.post(
       }
 
       const activeCount = await countActiveMembers(org.id);
-      if (activeCount + incoming.length > org.memberLimit) {
+      if (activeCount + incoming.length > effectiveMemberLimit(org)) {
         res.status(409).json({
-          error: `Import would exceed this organization's member limit (${org.memberLimit}).`,
+          error: `Import would exceed this organization's member limit (${effectiveMemberLimit(org)}).`,
           code: "MEMBER_LIMIT_REACHED",
         });
         return;
@@ -2195,11 +2454,691 @@ router.post(
   },
 );
 
-// ─── Verify scanned QR token (exact match only) ───────────────────────────────
-// The full verification token must match exactly. No partial/ilike match,
-// no name fallback, and no discarding of a ":suffix" — a rolling-code
-// suffix is not accepted until signed rolling tokens actually exist, so
-// `token:anything` is simply an unknown token.
+// ─── Phase 2: claim ownership, signed QR, share links, PIN reset ─────────────
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function base64UrlEncode(buf: Buffer): string {
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlDecode(value: string): Buffer | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  try {
+    return Buffer.from(value.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  } catch {
+    return null;
+  }
+}
+
+// Claim org ownership: requires BOTH a valid (non-weak) manager PIN and
+// a valid Supabase JWT. Sets manager_user_id when unclaimed or already
+// the caller's; 409 when owned by someone else. This is the bridge from
+// PIN-only (dual) to JWT ownership; it deliberately does not use
+// requireManagerPin, which in jwt mode would reject an unclaimed org.
+router.post(
+  "/organizations/:id/claim-ownership",
+  managerRateLimit,
+  async (req: Request, res: Response) => {
+    try {
+      const orgId = cappedString(req.params["id"], 128);
+      const org = orgId ? await fetchOrgById(orgId) : null;
+      if (!org) {
+        res.status(404).json({ error: "Organization not found." });
+        return;
+      }
+
+      const user = await authenticateSupabaseJwt(req);
+      if (!user) {
+        res.status(401).json({
+          error: "Sign in first: a valid Supabase access token (Bearer) is required to claim ownership.",
+          code: "MANAGER_JWT_REQUIRED",
+        });
+        return;
+      }
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.id)) {
+        res.status(401).json({ error: "Invalid account identity.", code: "MANAGER_JWT_REQUIRED" });
+        return;
+      }
+
+      const presented = req.headers["x-manager-pin"];
+      const pin = typeof presented === "string" ? presented.trim() : "";
+      if (!pin) {
+        res.status(401).json({
+          error: "Manager PIN required. Send it in the x-manager-pin header.",
+          code: "MANAGER_PIN_REQUIRED",
+        });
+        return;
+      }
+      const { data: orgRow } = await db
+        .from("organizations")
+        .select("manager_pin")
+        .eq("id", org.id)
+        .maybeSingle();
+      if (isWeakPin(pin) || !verifyManagerPinAgainstStored(pin, orgRow?.manager_pin)) {
+        res.status(403).json({
+          error:
+            "Invalid manager PIN. If this organization still uses a default PIN, reset it via email first, then claim ownership.",
+          code: "MANAGER_PIN_INVALID",
+        });
+        return;
+      }
+
+      if (org.managerUserId && org.managerUserId !== user.id) {
+        res.status(409).json({
+          error: "This organization is already claimed by another account.",
+          code: "ORG_ALREADY_CLAIMED",
+        });
+        return;
+      }
+
+      // Conditional update closes the two-claimants race: only writes
+      // while unclaimed or already the caller's.
+      const { data: updated, error } = await db
+        .from("organizations")
+        .update({ manager_user_id: user.id })
+        .eq("id", org.id)
+        .or(`manager_user_id.is.null,manager_user_id.eq.${user.id}`)
+        .select("id");
+      if (error) {
+        if (isMissingTableError(error)) {
+          res.status(503).json({
+            error: "Ownership claiming is not available yet (database migration pending).",
+            code: "MIGRATION_PENDING",
+          });
+          return;
+        }
+        res.status(500).json({ error: "Failed to claim ownership." });
+        return;
+      }
+      if (!updated || updated.length === 0) {
+        res.status(409).json({
+          error: "This organization is already claimed by another account.",
+          code: "ORG_ALREADY_CLAIMED",
+        });
+        return;
+      }
+
+      const fresh = (await fetchOrgById(org.id)) ?? { ...org, managerUserId: user.id };
+      res.json({ ok: true, organization: managerOrgDTO(fresh) });
+    } catch {
+      res.status(500).json({ error: "Failed to claim ownership." });
+    }
+  },
+);
+
+// ─── Signed rolling QR ────────────────────────────────────────────────────────
+//
+// Token: nq1.<base64url(JSON payload)>.<base64url(HMAC-SHA256)>
+// Payload: { v:1, orgId, memberId, iat, exp (iat+60), jti }.
+// Secret: QR_SIGNING_SECRET, falling back to API_SECRET_KEY; with
+// neither configured issuance fails 503 (never an unsigned token).
+// The member proves possession of their static verificationToken to
+// mint a short-lived signed token for display; gate verification
+// (below) checks signature + expiry + live member status, so a
+// screenshot dies in 60 seconds and a revoked member fails at once.
+
+const QR_TOKEN_TTL_SECONDS = 60;
+
+function qrSigningSecret(): string {
+  return (
+    (process.env.QR_SIGNING_SECRET || "").trim() ||
+    (process.env.API_SECRET_KEY || "").trim()
+  );
+}
+
+interface QrPayload {
+  v: 1;
+  orgId: string;
+  memberId: string;
+  iat: number;
+  exp: number;
+  jti: string;
+}
+
+function signQrToken(payload: QrPayload, secret: string): string {
+  const payloadB64 = base64UrlEncode(Buffer.from(JSON.stringify(payload), "utf8"));
+  const sig = crypto
+    .createHmac("sha256", secret)
+    .update(`nq1.${payloadB64}`, "utf8")
+    .digest();
+  return `nq1.${payloadB64}.${base64UrlEncode(sig)}`;
+}
+
+/** Returns the payload only if format, signature and expiry all pass. */
+function verifySignedQrToken(token: string, secret: string): QrPayload | null {
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== "nq1") return null;
+  const payloadB64 = parts[1] ?? "";
+  const presentedSig = parts[2] ?? "";
+  const expectedSig = base64UrlEncode(
+    crypto.createHmac("sha256", secret).update(`nq1.${payloadB64}`, "utf8").digest(),
+  );
+  if (!constantTimeEqual(presentedSig, expectedSig)) return null;
+  const raw = base64UrlDecode(payloadB64);
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  const payload: QrPayload = {
+    v: 1,
+    orgId: cappedString(parsed["orgId"], 128),
+    memberId: cappedString(parsed["memberId"], 128),
+    iat: Number(parsed["iat"]),
+    exp: Number(parsed["exp"]),
+    jti: cappedString(parsed["jti"], 64),
+  };
+  if (
+    parsed["v"] !== 1 ||
+    !payload.orgId ||
+    !payload.memberId ||
+    !Number.isFinite(payload.iat) ||
+    !Number.isFinite(payload.exp) ||
+    payload.exp <= Math.floor(Date.now() / 1000) ||
+    payload.exp - payload.iat > QR_TOKEN_TTL_SECONDS + 5
+  ) {
+    return null;
+  }
+  return payload;
+}
+
+router.post(
+  "/organizations/:id/qr-token",
+  qrTokenRateLimit,
+  async (req: Request, res: Response) => {
+    try {
+      const secret = qrSigningSecret();
+      if (!secret) {
+        res.status(503).json({
+          error: "Signed QR codes are not configured on the server.",
+          code: "QR_NOT_CONFIGURED",
+        });
+        return;
+      }
+      const orgId = cappedString(req.params["id"], 128);
+      const body = isRecord(req.body) ? req.body : {};
+      const memberId = cappedString(body["memberId"], 128);
+      const verificationToken =
+        typeof body["verificationToken"] === "string" ? body["verificationToken"].trim() : "";
+      if (!orgId || !memberId || !verificationToken) {
+        res.status(400).json({ error: "memberId and verificationToken are required." });
+        return;
+      }
+
+      let { data: memberRow } = await db
+        .from("org_members")
+        .select("*")
+        .eq("id", memberId)
+        .eq("org_id", orgId)
+        .maybeSingle();
+      if (!memberRow) {
+        // Older issued cards carry no memberId (client sends card id);
+        // fall back to the verification token, which is checked
+        // constant-time below either way.
+        const byToken = await db
+          .from("org_members")
+          .select("*")
+          .eq("verification_token", verificationToken)
+          .eq("org_id", orgId)
+          .maybeSingle();
+        memberRow = byToken.data;
+      }
+      if (!memberRow) {
+        res.status(404).json({ error: "Member not found in this organization." });
+        return;
+      }
+      const member = mapMemberFromDB(memberRow);
+      if (!constantTimeEqual(verificationToken, member.verificationToken)) {
+        res.status(403).json({ error: "Verification token does not match this member." });
+        return;
+      }
+      if (
+        member.status !== "active" ||
+        (member.expiresAt && new Date(member.expiresAt).getTime() < Date.now())
+      ) {
+        res.status(403).json({ error: "This pass is not active.", code: "PASS_INACTIVE" });
+        return;
+      }
+
+      const iat = Math.floor(Date.now() / 1000);
+      const payload: QrPayload = {
+        v: 1,
+        orgId,
+        memberId: member.id,
+        iat,
+        exp: iat + QR_TOKEN_TTL_SECONDS,
+        jti: crypto.randomBytes(9).toString("hex"),
+      };
+      res.json({
+        token: signQrToken(payload, secret),
+        expiresAt: new Date(payload.exp * 1000).toISOString(),
+        expiresInSeconds: QR_TOKEN_TTL_SECONDS,
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to issue QR token." });
+    }
+  },
+);
+
+// ─── Expiring share links ─────────────────────────────────────────────────────
+//
+// Replaces permanent unsigned full-ID bearer shares. The client sends a
+// display payload; the server whitelists fields (image URIs, notes,
+// tokens and any other keys are dropped), caps size, stores only
+// SHA-256(token) and SHA-256(revokeSecret), and expires the link
+// (default 24h, max 72h). The raw token/revokeSecret are returned once.
+
+const SHARE_PAYLOAD_STRING_FIELDS: Record<string, number> = {
+  title: 120,
+  nameOnCard: 120,
+  idNumber: 80,
+  cardType: 40,
+  expiryDate: 40,
+  orgName: 120,
+  issuer: 120,
+  barcodeFormat: 20,
+  primaryColor: 7,
+  accentColor: 7,
+};
+const SHARE_CUSTOM_FIELD_DENY = /image|photo|uri|note|token|password|pin|secret/i;
+const SHARE_PAYLOAD_MAX_BYTES = 8_192;
+
+function sanitizeSharePayload(value: unknown): Record<string, unknown> | null {
+  if (!isRecord(value)) return null;
+  const out: Record<string, unknown> = {};
+  for (const [field, maxLength] of Object.entries(SHARE_PAYLOAD_STRING_FIELDS)) {
+    const v = cappedString(value[field], maxLength);
+    if (v) out[field] = v;
+  }
+  if (isRecord(value["customFields"])) {
+    const fields: Record<string, string> = {};
+    for (const [key, raw] of Object.entries(value["customFields"]).slice(0, 20)) {
+      if (SHARE_CUSTOM_FIELD_DENY.test(key)) continue;
+      if (typeof raw === "string" || typeof raw === "number") {
+        const v = String(raw).trim().slice(0, 200);
+        // Drop URI-looking values even under an innocuous key.
+        if (v && !/^(https?:|file:|content:|data:)/i.test(v)) {
+          fields[key.slice(0, 80)] = v;
+        }
+      }
+    }
+    if (Object.keys(fields).length > 0) out["customFields"] = fields;
+  }
+  if (Object.keys(out).length === 0) return null;
+  if (Buffer.byteLength(JSON.stringify(out), "utf8") > SHARE_PAYLOAD_MAX_BYTES) return null;
+  return out;
+}
+
+router.post("/share-links", shareLinkRateLimit, async (req: Request, res: Response) => {
+  try {
+    const body = isRecord(req.body) ? req.body : {};
+    const payload = sanitizeSharePayload(body["payload"]);
+    if (!payload) {
+      res.status(400).json({
+        error:
+          "A shareable payload is required (title/nameOnCard/idNumber etc.; images and notes cannot be shared).",
+      });
+      return;
+    }
+    const requestedHours = body["expiresInHours"];
+    const expiresInHours =
+      requestedHours === undefined ? 24 : Number(requestedHours);
+    if (!Number.isFinite(expiresInHours) || expiresInHours <= 0 || expiresInHours > 72) {
+      res.status(400).json({ error: "expiresInHours must be greater than 0 and at most 72." });
+      return;
+    }
+    const expiresAt = new Date(Date.now() + expiresInHours * 60 * 60 * 1000);
+
+    const token = base64UrlEncode(crypto.randomBytes(32));
+    const revokeSecret = base64UrlEncode(crypto.randomBytes(32));
+    const { error } = await db.from("share_links").insert({
+      token_hash: sha256Hex(token),
+      revoke_secret_hash: sha256Hex(revokeSecret),
+      payload,
+      expires_at: expiresAt.toISOString(),
+    });
+    if (error) {
+      if (isMissingTableError(error)) {
+        res.status(503).json({
+          error: "Share links are not available yet (database migration pending).",
+          code: "MIGRATION_PENDING",
+        });
+        return;
+      }
+      res.status(500).json({ error: "Failed to create share link." });
+      return;
+    }
+    res.status(201).json({ token, expiresAt: expiresAt.toISOString(), revokeSecret });
+  } catch {
+    res.status(500).json({ error: "Failed to create share link." });
+  }
+});
+
+router.get("/share-links/:token", shareLinkRateLimit, async (req: Request, res: Response) => {
+  try {
+    const token = cappedString(req.params["token"], 128);
+    if (!token) {
+      res.status(404).json({ error: "Share link not found." });
+      return;
+    }
+    const { data: row, error } = await db
+      .from("share_links")
+      .select("payload, expires_at, revoked_at, created_at")
+      .eq("token_hash", sha256Hex(token))
+      .maybeSingle();
+    if (error && isMissingTableError(error)) {
+      res.status(503).json({ error: "Share links are not available yet.", code: "MIGRATION_PENDING" });
+      return;
+    }
+    if (!row) {
+      res.status(404).json({ error: "Share link not found." });
+      return;
+    }
+    if (row.revoked_at || new Date(row.expires_at).getTime() <= Date.now()) {
+      res.status(410).json({ error: "This share link has expired or been revoked.", code: "SHARE_LINK_GONE" });
+      return;
+    }
+    res.json({ payload: row.payload, expiresAt: row.expires_at, createdAt: row.created_at });
+  } catch {
+    res.status(500).json({ error: "Failed to load share link." });
+  }
+});
+
+router.post(
+  "/share-links/:token/revoke",
+  shareLinkRateLimit,
+  async (req: Request, res: Response) => {
+    try {
+      const token = cappedString(req.params["token"], 128);
+      const body = isRecord(req.body) ? req.body : {};
+      const revokeSecret =
+        typeof body["revokeSecret"] === "string" ? body["revokeSecret"].trim() : "";
+      if (!token || !revokeSecret) {
+        res.status(400).json({ error: "revokeSecret is required." });
+        return;
+      }
+      const { data: row, error } = await db
+        .from("share_links")
+        .select("id, revoke_secret_hash, revoked_at")
+        .eq("token_hash", sha256Hex(token))
+        .maybeSingle();
+      if (error && isMissingTableError(error)) {
+        res.status(503).json({ error: "Share links are not available yet.", code: "MIGRATION_PENDING" });
+        return;
+      }
+      if (!row) {
+        res.status(404).json({ error: "Share link not found." });
+        return;
+      }
+      if (!constantTimeEqual(sha256Hex(revokeSecret), String(row.revoke_secret_hash))) {
+        res.status(403).json({ error: "Invalid revoke secret." });
+        return;
+      }
+      if (!row.revoked_at) {
+        await db
+          .from("share_links")
+          .update({ revoked_at: new Date().toISOString() })
+          .eq("id", row.id);
+      }
+      res.json({ ok: true, revoked: true });
+    } catch {
+      res.status(500).json({ error: "Failed to revoke share link." });
+    }
+  },
+);
+
+// ─── Manager PIN reset via email OTP ──────────────────────────────────────────
+//
+// Existing PINs were publicly exposed, so reset is the recovery path
+// (and unblocks default-PIN managers). Code: 6 digits, stored hashed,
+// 15-minute expiry, max 5 attempts, single-use. Sent via Resend;
+// unconfigured email fails honest 503 and the code is NEVER returned
+// in a response. Request responses are generic to avoid org/email
+// enumeration (config 503 excepted — it reveals no account data).
+
+function resendConfigured(): boolean {
+  return Boolean(
+    (process.env.RESEND_API_KEY || "").trim() &&
+      (process.env.RESEND_FROM_EMAIL || "").trim(),
+  );
+}
+
+function sendResendEmail(to: string, subject: string, text: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const data = JSON.stringify({
+      from: (process.env.RESEND_FROM_EMAIL || "").trim(),
+      to: [to],
+      subject,
+      text,
+    });
+    const req = https.request(
+      {
+        hostname: "api.resend.com",
+        port: 443,
+        path: "/emails",
+        method: "POST",
+        timeout: 15_000,
+        headers: {
+          Authorization: `Bearer ${(process.env.RESEND_API_KEY || "").trim()}`,
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(data),
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve((res.statusCode ?? 500) < 300));
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on("error", () => resolve(false));
+    req.write(data);
+    req.end();
+  });
+}
+
+const PIN_RESET_GENERIC =
+  "If that email matches this organization's manager email, a reset code has been sent. It expires in 15 minutes.";
+
+router.post(
+  "/organizations/:id/manager-pin/reset-request",
+  pinResetRateLimit,
+  async (req: Request, res: Response) => {
+    try {
+      if (!resendConfigured()) {
+        res.status(503).json({
+          error: "PIN reset email is not configured on the server. Please contact support.",
+          code: "EMAIL_NOT_CONFIGURED",
+        });
+        return;
+      }
+      const orgId = cappedString(req.params["id"], 128);
+      const body = isRecord(req.body) ? req.body : {};
+      const email = normalizeEmail(body["email"]);
+      const org = orgId ? await fetchOrgById(orgId) : null;
+
+      // Generic response for unknown org / mismatched email: no code is
+      // created or sent, and nothing reveals which check failed.
+      if (!org || !isValidEmail(email) || normalizeEmail(org.managerEmail) !== email) {
+        res.json({ ok: true, message: PIN_RESET_GENERIC });
+        return;
+      }
+
+      const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+      // Invalidate any earlier unused codes for this org.
+      await db
+        .from("manager_pin_resets")
+        .update({ consumed_at: new Date().toISOString() })
+        .eq("org_id", org.id)
+        .is("consumed_at", null);
+      const { data: resetRow, error } = await db
+        .from("manager_pin_resets")
+        .insert({
+          org_id: org.id,
+          email,
+          code_hash: sha256Hex(`${org.id}:${code}`),
+          attempts: 0,
+          expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        })
+        .select("id")
+        .single();
+      if (error || !resetRow) {
+        if (error && isMissingTableError(error)) {
+          res.status(503).json({
+            error: "PIN reset is not available yet (database migration pending).",
+            code: "MIGRATION_PENDING",
+          });
+          return;
+        }
+        res.status(500).json({ error: "Failed to start PIN reset." });
+        return;
+      }
+
+      const sent = await sendResendEmail(
+        email,
+        "Your nascard manager PIN reset code",
+        `Your nascard manager PIN reset code for ${org.name} is: ${code}\n\n` +
+          "It expires in 15 minutes and can be used once. " +
+          "If you did not request this, ignore this email — your PIN has not changed.",
+      );
+      if (!sent) {
+        // Do not leave a live code nobody received.
+        await db
+          .from("manager_pin_resets")
+          .update({ consumed_at: new Date().toISOString() })
+          .eq("id", resetRow.id);
+        res.status(502).json({
+          error: "The reset email could not be sent. Please try again shortly.",
+          code: "EMAIL_SEND_FAILED",
+        });
+        return;
+      }
+      res.json({ ok: true, message: PIN_RESET_GENERIC });
+    } catch {
+      res.status(500).json({ error: "Failed to start PIN reset." });
+    }
+  },
+);
+
+router.post(
+  "/organizations/:id/manager-pin/reset-confirm",
+  pinResetRateLimit,
+  async (req: Request, res: Response) => {
+    try {
+      const orgId = cappedString(req.params["id"], 128);
+      const body = isRecord(req.body) ? req.body : {};
+      const email = normalizeEmail(body["email"]);
+      const code = cappedString(body["code"], 6);
+      const newPin = cappedString(body["newPin"], 8);
+
+      if (!/^\d{4,8}$/.test(newPin) || isWeakPin(newPin)) {
+        res.status(400).json({
+          error: "New PIN must be 4-8 digits and not a default/weak PIN like 1234.",
+          code: "WEAK_PIN",
+        });
+        return;
+      }
+      const genericInvalid = {
+        error: "That reset code is invalid or has expired. Request a new code and try again.",
+        code: "RESET_CODE_INVALID",
+      };
+      if (!orgId || !isValidEmail(email) || !/^\d{6}$/.test(code)) {
+        res.status(400).json(genericInvalid);
+        return;
+      }
+
+      const { data: rows, error } = await db
+        .from("manager_pin_resets")
+        .select("*")
+        .eq("org_id", orgId)
+        .eq("email", email)
+        .is("consumed_at", null)
+        .order("created_at", { ascending: false })
+        .limit(1);
+      if (error && isMissingTableError(error)) {
+        res.status(503).json({
+          error: "PIN reset is not available yet (database migration pending).",
+          code: "MIGRATION_PENDING",
+        });
+        return;
+      }
+      const reset = rows?.[0];
+      if (
+        !reset ||
+        new Date(reset.expires_at).getTime() <= Date.now() ||
+        Number(reset.attempts) >= 5
+      ) {
+        if (reset && Number(reset.attempts) >= 5) {
+          await db
+            .from("manager_pin_resets")
+            .update({ consumed_at: new Date().toISOString() })
+            .eq("id", reset.id);
+        }
+        res.status(400).json(genericInvalid);
+        return;
+      }
+
+      if (!constantTimeEqual(sha256Hex(`${orgId}:${code}`), String(reset.code_hash))) {
+        const attempts = Number(reset.attempts) + 1;
+        await db
+          .from("manager_pin_resets")
+          .update({
+            attempts,
+            ...(attempts >= 5 ? { consumed_at: new Date().toISOString() } : {}),
+          })
+          .eq("id", reset.id);
+        res.status(400).json(genericInvalid);
+        return;
+      }
+
+      // Single-use: consume conditionally first; a concurrent confirm
+      // with the same code loses here.
+      const { data: consumed } = await db
+        .from("manager_pin_resets")
+        .update({ consumed_at: new Date().toISOString() })
+        .eq("id", reset.id)
+        .is("consumed_at", null)
+        .select("id");
+      if (!consumed || consumed.length === 0) {
+        res.status(400).json(genericInvalid);
+        return;
+      }
+
+      const { error: pinError } = await db
+        .from("organizations")
+        .update({ manager_pin: hashManagerPin(newPin) })
+        .eq("id", orgId);
+      if (pinError) {
+        res.status(500).json({
+          error: "PIN reset failed after the code was used. Request a new code and try again.",
+        });
+        return;
+      }
+      res.json({ ok: true, message: "Manager PIN updated. Use the new PIN to manage this organization." });
+    } catch {
+      res.status(500).json({ error: "Failed to reset PIN." });
+    }
+  },
+);
+
+// ─── Verify scanned QR token ──────────────────────────────────────────────────
+// Two token forms:
+// - Signed rolling token "nq1.*": HMAC + 60s expiry verified, then the
+//   member is loaded by id and live status checked below. A forged,
+//   tampered or expired token is UNKNOWN_TOKEN.
+// - Static verification token (legacy installed app): exact match only,
+//   no partial/ilike, no name fallback, no ":suffix" discarding.
+//   Dual-accept window: static tokens keep working until
+//   STATIC_QR_REVOKED=true, which is the revoke path once the app
+//   ships signed-QR display (see PHASE2-DEPLOY.md).
 router.post(
   "/organizations/:id/verify",
   tokenVerifyRateLimit,
@@ -2208,20 +3147,59 @@ router.post(
       const orgId = cappedString(req.params["id"], 128);
       const body = isRecord(req.body) ? req.body : {};
       const token = typeof body["token"] === "string" ? body["token"].trim() : "";
-      if (!token || token.length > 256) {
+      if (!token || token.length > 1024) {
         res.status(400).json({ error: "Verification token required." });
         return;
       }
 
-      let query = db.from("org_members").select("*").eq("verification_token", token);
-      if (orgId && orgId !== "global") {
-        query = query.eq("org_id", orgId);
-        await autoExpireMembers(orgId);
-      }
-      const { data: memberRow, error } = await query.maybeSingle();
-      if (error || !memberRow) {
-        res.json({ valid: false, reason: "UNKNOWN_TOKEN", message: "No record found." });
-        return;
+      let memberRow: any = null;
+      if (token.startsWith("nq1.")) {
+        const secret = qrSigningSecret();
+        if (!secret) {
+          res.status(503).json({
+            valid: false,
+            reason: "QR_NOT_CONFIGURED",
+            message: "Signed QR verification is not configured on the server.",
+          });
+          return;
+        }
+        const payload = verifySignedQrToken(token, secret);
+        if (!payload || (orgId && orgId !== "global" && payload.orgId !== orgId)) {
+          res.json({ valid: false, reason: "UNKNOWN_TOKEN", message: "No record found." });
+          return;
+        }
+        await autoExpireMembers(payload.orgId);
+        const { data, error } = await db
+          .from("org_members")
+          .select("*")
+          .eq("id", payload.memberId)
+          .eq("org_id", payload.orgId)
+          .maybeSingle();
+        if (error || !data) {
+          res.json({ valid: false, reason: "UNKNOWN_TOKEN", message: "No record found." });
+          return;
+        }
+        memberRow = data;
+      } else {
+        if (process.env.STATIC_QR_REVOKED === "true") {
+          res.json({
+            valid: false,
+            reason: "STATIC_QR_REVOKED",
+            message: "This QR code is no longer accepted. Ask the member to open their pass in the app for a fresh code.",
+          });
+          return;
+        }
+        let query = db.from("org_members").select("*").eq("verification_token", token);
+        if (orgId && orgId !== "global") {
+          query = query.eq("org_id", orgId);
+          await autoExpireMembers(orgId);
+        }
+        const { data, error } = await query.maybeSingle();
+        if (error || !data) {
+          res.json({ valid: false, reason: "UNKNOWN_TOKEN", message: "No record found." });
+          return;
+        }
+        memberRow = data;
       }
 
       const member = mapMemberFromDB(memberRow);

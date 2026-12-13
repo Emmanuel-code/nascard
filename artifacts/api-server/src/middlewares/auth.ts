@@ -17,6 +17,17 @@ import { supabase } from "../lib/supabase";
  *   account auth: PINs are short, existing PINs were exposed by the old
  *   public org dump, and a proper Supabase-JWT + ownership model with a
  *   forced PIN reset (email OTP) is still required.
+ *
+ * Phase 2 (2026-12-13): staged Supabase-JWT ownership.
+ * - MANAGER_AUTH_MODE=dual (default): a Bearer Supabase JWT whose user id
+ *   equals organizations.manager_user_id is accepted; the existing
+ *   x-manager-pin path also still works, so the installed app is not
+ *   bricked. An invalid/foreign JWT never blocks a valid PIN in dual.
+ * - MANAGER_AUTH_MODE=jwt: PIN-only requests are rejected; only the
+ *   owning JWT passes. Flip only after the migration is applied and
+ *   managers have claimed ownership (see docs/PHASE2-DEPLOY.md).
+ * - Any other MANAGER_AUTH_MODE value falls back to dual (fail-safe for
+ *   availability during rollout; it never widens beyond dual).
  */
 
 // ─── Constant-time comparison ────────────────────────────────────────────────
@@ -174,18 +185,60 @@ export function verifyManagerPinAgainstStored(
   return constantTimeEqual(presentedPin, stored);
 }
 
+// ─── Supabase JWT (phase 2 ownership) ────────────────────────────────────────
+
+export type ManagerAuthMode = "dual" | "jwt";
+
+export function managerAuthMode(): ManagerAuthMode {
+  return (process.env.MANAGER_AUTH_MODE || "").trim().toLowerCase() === "jwt"
+    ? "jwt"
+    : "dual";
+}
+
+export function bearerToken(req: Request): string {
+  const authHeader = req.headers["authorization"];
+  return typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+    ? authHeader.slice("Bearer ".length).trim()
+    : "";
+}
+
+export interface JwtUser {
+  id: string;
+  email: string | null;
+}
+
+/**
+ * Validate a Supabase access token via auth.getUser. Returns null for a
+ * missing/invalid/expired token (never throws). Note: a Bearer API key
+ * (requireApiKey surfaces) is not a JWT and simply returns null here.
+ */
+export async function authenticateSupabaseJwt(req: Request): Promise<JwtUser | null> {
+  const token = bearerToken(req);
+  if (!token || !supabase) return null;
+  try {
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data?.user?.id) return null;
+    return { id: data.user.id, email: data.user.email ?? null };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Express middleware for manager routes on /organizations/:id/...
  * - Loads the org row, stores it on res.locals.organizationRow so the
- *   handler does not need to fetch it again.
- * - Requires the `x-manager-pin` header. Missing header => 401, always.
+ *   handler does not need to fetch it again; also sets
+ *   res.locals.managerAuthMethod ("jwt" | "pin") and, for JWT,
+ *   res.locals.managerUserId.
+ * - dual (default): owning Supabase JWT (manager_user_id match) OR the
+ *   existing x-manager-pin. Installed-app PIN flows keep working,
+ *   including pre-migration rows where manager_user_id is absent.
+ * - jwt: owning JWT only; PIN-only is rejected with 401.
  * - Rejects weak/default PINs (e.g. the old default "1234", which was
  *   publicly exposed) even if they match the stored value. Managers on a
- *   default PIN are locked out of manager routes until a PIN-reset flow
- *   (email OTP) ships — that is intentional containment, and the installed
- *   app already falls back to its local roster cache on a non-200 here.
+ *   default PIN use the email-OTP PIN reset, then claim ownership.
  */
-export async function requireManagerPin(
+export async function requireManagerAuth(
   req: Request,
   res: Response,
   next: NextFunction,
@@ -202,16 +255,6 @@ export async function requireManagerPin(
       return;
     }
 
-    const presented = req.headers["x-manager-pin"];
-    if (typeof presented !== "string" || !presented.trim()) {
-      res.status(401).json({
-        error: "Manager PIN required. Send it in the x-manager-pin header.",
-        code: "MANAGER_PIN_REQUIRED",
-      });
-      return;
-    }
-    const pin = presented.trim();
-
     const { data: orgRow, error } = await supabase
       .from("organizations")
       .select("*")
@@ -226,6 +269,51 @@ export async function requireManagerPin(
       return;
     }
 
+    const mode = managerAuthMode();
+    const presented = req.headers["x-manager-pin"];
+    const pin = typeof presented === "string" ? presented.trim() : "";
+
+    // JWT ownership path (both modes). Only an exact manager_user_id
+    // match passes; an unclaimed org (null/absent) never passes on JWT
+    // alone — claiming requires PIN + JWT (claim-ownership route).
+    if (bearerToken(req)) {
+      const user = await authenticateSupabaseJwt(req);
+      const ownerId =
+        typeof orgRow.manager_user_id === "string" ? orgRow.manager_user_id : null;
+      if (user && ownerId && user.id === ownerId) {
+        res.locals["organizationRow"] = orgRow;
+        res.locals["managerAuthMethod"] = "jwt";
+        res.locals["managerUserId"] = user.id;
+        next();
+        return;
+      }
+      if (mode === "jwt") {
+        res.status(user ? 403 : 401).json({
+          error: user
+            ? "This account does not own this organization. Claim ownership with the manager PIN first."
+            : "Manager sign-in required. Send a valid Supabase access token as a Bearer token.",
+          code: user ? "MANAGER_NOT_OWNER" : "MANAGER_JWT_REQUIRED",
+        });
+        return;
+      }
+      // dual: fall through to the PIN check below.
+    } else if (mode === "jwt") {
+      res.status(401).json({
+        error:
+          "Manager sign-in required. PIN-only access is disabled; send a Supabase access token as a Bearer token.",
+        code: "MANAGER_JWT_REQUIRED",
+      });
+      return;
+    }
+
+    if (!pin) {
+      res.status(401).json({
+        error: "Manager PIN required. Send it in the x-manager-pin header.",
+        code: "MANAGER_PIN_REQUIRED",
+      });
+      return;
+    }
+
     if (isWeakPin(pin) || !verifyManagerPinAgainstStored(pin, orgRow.manager_pin)) {
       res.status(403).json({
         error:
@@ -236,11 +324,15 @@ export async function requireManagerPin(
     }
 
     res.locals["organizationRow"] = orgRow;
+    res.locals["managerAuthMethod"] = "pin";
     next();
   } catch {
     res.status(500).json({ error: "Manager authorization check failed." });
   }
 }
+
+/** Back-compat name: existing routes keep importing requireManagerPin. */
+export const requireManagerPin = requireManagerAuth;
 
 // ─── Simple in-memory rate limiting ──────────────────────────────────────────
 

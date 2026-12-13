@@ -1,9 +1,9 @@
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import QRCode from 'react-native-qrcode-svg';
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Platform,
   ScrollView,
   StyleSheet,
@@ -14,6 +14,7 @@ import {
 import { showCustomAlert } from '@/components/StyledAlert';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useCards } from '@/contexts/CardContext';
+import { fetchShareLink } from '@/lib/shareLinks';
 import { useColors } from '@/hooks/useColors';
 import type { CardType } from '@/types/card';
 import { formatExpiry, getExpiryStatus, getDaysUntilExpiry } from '@/types/card';
@@ -49,44 +50,188 @@ const TYPE_ICONS: Record<CardType, { icon: string; lib: 'ionicons' | 'mci' }> = 
   membership: { icon: 'shield-checkmark', lib: 'ionicons' },
 };
 
+type ShareState =
+  | { kind: 'loading' }
+  | { kind: 'legacy' }
+  | { kind: 'gone'; title: string; message: string }
+  | { kind: 'error'; message: string }
+  | { kind: 'ready'; card: SharedCardPayload; expiresAt: string | null };
+
+// Old permanent links carried the whole card base64-encoded in the URL.
+// They never expired and could not be revoked, so they are rejected
+// outright — the sender must create a new expiring link.
+function isLegacyEncodedToken(token: string): boolean {
+  try {
+    const normalized = token.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+    const parsed = JSON.parse(atob(padded));
+    return (
+      !!parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.title === 'string' &&
+      ('idNumber' in parsed || 'sharedAt' in parsed)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function normalizeShareResult(result: any): { card: SharedCardPayload; expiresAt: string | null } | null {
+  const payload = result?.payload ?? result?.card ?? result?.data ?? result;
+  if (!payload || typeof payload !== 'object' || typeof payload.title !== 'string') return null;
+  const cardTypes: CardType[] = ['id', 'health', 'loyalty', 'membership'];
+  return {
+    card: {
+      v: typeof payload.v === 'number' ? payload.v : 2,
+      title: payload.title,
+      nameOnCard: typeof payload.nameOnCard === 'string' ? payload.nameOnCard : '',
+      idNumber: typeof payload.idNumber === 'string' ? payload.idNumber : '',
+      expiryDate: typeof payload.expiryDate === 'string' ? payload.expiryDate : '',
+      cardType: cardTypes.includes(payload.cardType) ? payload.cardType : 'id',
+      sharedAt: typeof payload.sharedAt === 'number' ? payload.sharedAt : Date.now(),
+    },
+    expiresAt:
+      typeof result?.expiresAt === 'string'
+        ? result.expiresAt
+        : typeof payload.expiresAt === 'string'
+          ? payload.expiresAt
+          : null,
+  };
+}
+
 export default function SharePage() {
   const { token } = useLocalSearchParams<{ token: string }>();
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { addCard, cards } = useCards();
+  const { addCard } = useCards();
   const [isSaved, setIsSaved] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [state, setState] = useState<ShareState>({ kind: 'loading' });
 
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
 
-  const card = useMemo((): SharedCardPayload | null => {
-    if (!token) return null;
+  const load = useCallback(async () => {
+    if (!token) {
+      setState({ kind: 'gone', title: 'Invalid link', message: 'This share link is missing its code.' });
+      return;
+    }
+    if (isLegacyEncodedToken(token)) {
+      setState({ kind: 'legacy' });
+      return;
+    }
+    setState({ kind: 'loading' });
     try {
-      return JSON.parse(atob(token));
-    } catch {
-      return null;
+      // The payload lives on the server; the token alone reveals nothing
+      // and stops working at expiry or when the sender revokes it.
+      const result: any = await fetchShareLink(token);
+      if (result?.revoked) {
+        setState({ kind: 'gone', title: 'Link revoked', message: 'The sender revoked this share link, so it no longer works.' });
+        return;
+      }
+      if (result?.expired) {
+        setState({ kind: 'gone', title: 'Link expired', message: 'This share link has expired. Ask the sender to create a new one.' });
+        return;
+      }
+      const normalized = normalizeShareResult(result);
+      if (!normalized) {
+        setState({ kind: 'error', message: 'The server returned a share link we could not read. Nothing was imported.' });
+        return;
+      }
+      if (normalized.expiresAt && new Date(normalized.expiresAt).getTime() <= Date.now()) {
+        setState({
+          kind: 'gone',
+          title: 'Link expired',
+          message: 'This share link has expired. Ask the sender to create a new one.',
+        });
+        return;
+      }
+      setState({ kind: 'ready', card: normalized.card, expiresAt: normalized.expiresAt });
+    } catch (e: any) {
+      const detail = `${e?.code ?? ''} ${e?.status ?? ''} ${e?.message ?? ''}`.toLowerCase();
+      if (detail.includes('revoked')) {
+        setState({
+          kind: 'gone',
+          title: 'Link revoked',
+          message: 'The sender revoked this share link, so it no longer works.',
+        });
+      } else if (detail.includes('expired') || detail.includes('410')) {
+        setState({
+          kind: 'gone',
+          title: 'Link expired',
+          message: 'This share link has expired. Ask the sender to create a new one.',
+        });
+      } else if (detail.includes('not found') || detail.includes('404')) {
+        setState({
+          kind: 'gone',
+          title: 'Link not found',
+          message: 'This share link does not exist or has already been removed.',
+        });
+      } else {
+        setState({
+          kind: 'error',
+          message: e?.message || 'Could not load this share link. Check your connection and try again.',
+        });
+      }
     }
   }, [token]);
 
-  if (!card) {
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  if (state.kind !== 'ready') {
+    const title =
+      state.kind === 'loading'
+        ? 'Loading shared card…'
+        : state.kind === 'legacy'
+          ? 'Old link no longer works'
+          : state.kind === 'gone'
+            ? state.title
+            : 'Could not load link';
+    const message =
+      state.kind === 'loading'
+        ? 'Checking this link with the nascard server.'
+        : state.kind === 'legacy'
+          ? 'Permanent share links have been revoked for security — they never expired and anyone holding one could view the card forever. Ask the sender to create a new expiring link from the card in their app.'
+          : state.message;
     return (
       <View style={[styles.root, { backgroundColor: colors.background }]}>
         <View style={[styles.header, { paddingTop: topPad + 8 }]}>
-          <TouchableOpacity onPress={() => router.canGoBack() ? router.back() : router.replace('/')} style={styles.iconBtn}>
+          <TouchableOpacity
+            onPress={() => router.canGoBack() ? router.back() : router.replace('/')}
+            style={styles.iconBtn}
+            accessibilityLabel="Go back"
+            accessibilityRole="button"
+          >
             <Ionicons name="arrow-back" size={24} color={colors.foreground} />
           </TouchableOpacity>
         </View>
         <View style={styles.errorState}>
-          <Ionicons name="alert-circle-outline" size={48} color={colors.mutedForeground} />
-          <Text style={[styles.errorTitle, { color: colors.foreground }]}>Invalid link</Text>
-          <Text style={[styles.errorSub, { color: colors.mutedForeground }]}>
-            This share link is invalid or has been corrupted.
-          </Text>
+          {state.kind === 'loading' ? (
+            <ActivityIndicator size="large" color={colors.primary} />
+          ) : (
+            <Ionicons name="alert-circle-outline" size={48} color={colors.mutedForeground} />
+          )}
+          <Text style={[styles.errorTitle, { color: colors.foreground }]}>{title}</Text>
+          <Text style={[styles.errorSub, { color: colors.mutedForeground }]}>{message}</Text>
+          {state.kind === 'error' ? (
+            <TouchableOpacity
+              onPress={load}
+              accessibilityLabel="Try loading the share link again"
+              accessibilityRole="button"
+              style={[styles.saveVaultBtn, { backgroundColor: colors.primary, paddingHorizontal: 24 }]}
+            >
+              <Text style={styles.saveVaultBtnText}>Try Again</Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
       </View>
     );
   }
+
+  const card = state.card;
+  const linkExpiresAt = state.expiresAt;
 
   const status = getExpiryStatus(card.expiryDate);
   const days = getDaysUntilExpiry(card.expiryDate);
@@ -117,7 +262,6 @@ export default function SharePage() {
         backImageUri: null,
         barcodeFormat: 'qr',
         barcodeValue: card.idNumber || card.title,
-        notes: `Imported via nascard P2P Peer Share on ${new Date().toLocaleDateString()}`,
         isPartnerIssued: false,
       });
       setIsSaved(true);
@@ -126,8 +270,11 @@ export default function SharePage() {
         { text: 'View Cards', onPress: () => router.push('/(tabs)/cards' as any) },
         { text: 'OK' },
       ], { type: 'success', icon: 'checkmark-circle' });
-    } catch {
-      showCustomAlert('Save Failed', 'Unable to save this card to your local vault.', undefined, { type: 'error' });
+    } catch (e: any) {
+      // CardContext enforces the free-plan limit on every add path,
+      // including share import — show its exact reason (e.g. limit
+      // reached) instead of a generic failure.
+      showCustomAlert('Save Failed', e?.message || 'Unable to save this card to your local vault.', undefined, { type: 'error' });
     } finally {
       setIsSaving(false);
     }
@@ -230,31 +377,22 @@ export default function SharePage() {
             <Text style={[styles.fieldLabel, { color: colors.mutedForeground }]}>Shared on</Text>
             <Text style={[styles.fieldValue, { color: colors.foreground }]}>{sharedDate}</Text>
           </View>
-        </View>
 
-        {/* QR code of this page's URL */}
-        {token ? (
-          <View style={[styles.qrCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-            <Text style={[styles.qrLabel, { color: colors.mutedForeground }]}>P2P Share Code</Text>
-            <View style={styles.qrWrap}>
-              <QRCode
-                value={`${typeof window !== 'undefined' ? window.location.href : `nascard://share/${token}`}`}
-                size={160}
-                color={colors.foreground}
-                backgroundColor={colors.card}
-              />
+          {linkExpiresAt ? (
+            <View style={styles.field}>
+              <Text style={[styles.fieldLabel, { color: colors.mutedForeground }]}>Link expires</Text>
+              <Text style={[styles.fieldValue, { color: colors.foreground }]}>
+                {new Date(linkExpiresAt).toLocaleString()}
+              </Text>
             </View>
-            <Text style={[styles.qrHint, { color: colors.mutedForeground }]}>
-              Others can scan this to view or import this shared card
-            </Text>
-          </View>
-        ) : null}
+          ) : null}
+        </View>
 
         {/* Disclaimer */}
         <View style={[styles.disclaimer, { backgroundColor: colors.muted, borderColor: colors.border }]}>
           <Ionicons name="information-circle-outline" size={16} color={colors.mutedForeground} />
           <Text style={[styles.disclaimerText, { color: colors.mutedForeground }]}>
-            Peer-to-peer sharing lets you store this credential directly into your encrypted personal vault.
+            This link expires and the sender can revoke it at any time. Anyone with the link can view the details above until then — only save it if you trust the sender.
           </Text>
         </View>
       </ScrollView>

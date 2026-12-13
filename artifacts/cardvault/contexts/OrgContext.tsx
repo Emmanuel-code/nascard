@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Card, CustomFieldSchema, Organization, OrgMember } from '@/types/card';
 import { useCards } from './CardContext';
+import { useAuth } from './AuthContext';
 
 // Re-export so consumers importing from OrgContext continue to work
 export type { CustomFieldSchema } from '@/types/card';
@@ -123,16 +124,29 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
   const [managedOrgs, setManagedOrgs] = useState<Organization[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const { addCard } = useCards();
+  // Optional: OrgProvider may render outside AuthProvider in some trees, in
+  // which case useAuth returns the empty default and there is no token.
+  const accessToken = useAuth()?.accessToken ?? null;
 
-  // Manager PIN known on this device (set at creation) — sent as a header on
-  // manager-only requests so the server can authorize them.
+  // Manager authorization, staged dual-accept: send the Supabase session
+  // token as Authorization: Bearer when signed in, ALONGSIDE the manager PIN
+  // known on this device (set at creation). The server can accept either
+  // during the transition, then drop the PIN once every manager is signed
+  // in and PINs have been reset (old PINs were publicly readable).
   const managerHeaders = useCallback(
     (orgId: string, extraPin?: string): Record<string, string> => {
       const pin = extraPin || managedOrgs.find((o) => o.id === orgId)?.managerPin;
-      return pin ? { 'x-manager-pin': pin } : {};
+      return {
+        ...(pin ? { 'x-manager-pin': pin } : {}),
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      };
     },
-    [managedOrgs],
+    [managedOrgs, accessToken],
   );
+
+  const authHeaders = useCallback((): Record<string, string> => {
+    return accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+  }, [accessToken]);
 
   const loadLocalManagedOrgs = useCallback(async () => {
     try {
@@ -178,7 +192,9 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       // every server org as "managed" (that handed every user every org).
       if (localOrgs.length > 0) {
         try {
-          const res = await fetchWithTimeout(`${API_BASE_URL}/organizations`);
+          const res = await fetchWithTimeout(`${API_BASE_URL}/organizations`, {
+            headers: { ...authHeaders() },
+          });
           if (res.ok) {
             const json = await readJsonSafe(res);
             const serverOrgs: Organization[] = json?.organizations || [];
@@ -214,7 +230,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [authHeaders]);
 
   useEffect(() => {
     loadLocalManagedOrgs();
@@ -236,7 +252,8 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       const payload = { ...data, tier: 'starter' as const, memberLimit: 25 };
       const res = await fetchWithTimeout(`${API_BASE_URL}/organizations`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        // Bearer lets the server bind the org to the signed-in manager.
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify(payload),
       });
       const json = await readJsonSafe(res);
@@ -255,7 +272,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       await saveManagedOrgs(updated);
       return created;
     },
-    [managedOrgs, saveManagedOrgs],
+    [managedOrgs, saveManagedOrgs, authHeaders],
   );
 
   const getOrgDetails = useCallback(
@@ -478,9 +495,18 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     throw notAvailable('Deleting an organization');
   }, []);
 
-  const resetManagerPin = useCallback(async (_orgId: string, _newPin: string) => {
-    throw notAvailable('Resetting the manager PIN');
-  }, []);
+  // After a successful server-side PIN reset (email OTP flow in manage
+  // screen), update the locally stored PIN so managerHeaders stop sending
+  // the stale one. This does not reset anything on the server by itself.
+  const resetManagerPin = useCallback(
+    async (orgId: string, newPin: string) => {
+      const updated = managedOrgs.map((o) =>
+        o.id === orgId ? { ...o, managerPin: newPin } : o,
+      );
+      await saveManagedOrgs(updated);
+    },
+    [managedOrgs, saveManagedOrgs],
+  );
 
   const refreshManagedOrgs = useCallback(async () => {
     await loadLocalManagedOrgs();
@@ -573,6 +599,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       logoUri: cardPayload.logoUri,
       customFields: cardPayload.customFields || {},
       verificationToken: cardPayload.verificationToken,
+      memberId: cardPayload.memberId || data.member?.id,
       createdAt: cardPayload.createdAt,
       updatedAt: cardPayload.updatedAt,
     } as Card;
@@ -592,7 +619,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     }
     const res = await fetchWithTimeout(`${API_BASE_URL}/organizations/${orgId}/withdraw`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-manager-pin': pin },
+      headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId, pin) },
       body: JSON.stringify({ ...payload, managerPin: pin }),
     });
     const data = await readJsonSafe(res);
@@ -603,7 +630,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     }
     await loadLocalManagedOrgs();
     return data.organization as Organization;
-  }, [loadLocalManagedOrgs, managedOrgs]);
+  }, [loadLocalManagedOrgs, managedOrgs, managerHeaders]);
 
   return (
     <OrgContext.Provider

@@ -75,11 +75,12 @@
     "expo-image-manipulator": "~14.0.8",
     "expo-local-authentication": "^17.0.8",
     "expo-notifications": "^0.32.17",
+    "expo-secure-store": "~15.0.8",
     "expo-sharing": "^14.0.8",
     "react": "19.1.0",
     "react-native": "0.81.5",
     "react-native-barcode-svg": "^0.0.15",
-    "react-native-document-scanner-plugin": "^2.0.4",
+    "react-native-document-scanner-plugin": "2.0.4",
     "react-native-qrcode-svg": "^6.3.21",
     "react-native-webview": "^13.12.5"
   }

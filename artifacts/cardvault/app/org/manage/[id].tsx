@@ -20,6 +20,7 @@ import {
 import QRCode from 'react-native-qrcode-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useOrg } from '@/contexts/OrgContext';
+import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
 import type { Organization, OrgMember, OrganizationPayoutRecord } from '@/types/card';
 
@@ -41,6 +42,7 @@ export default function OrgManagerDashboardScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const { session } = useAuth();
   const {
     getOrgDetails,
     getOrgMembers,
@@ -50,6 +52,7 @@ export default function OrgManagerDashboardScreen() {
     bulkExpireOrgMembers,
     bulkRevokeOrgMembers,
     deleteOrg,
+    resetManagerPin,
   } = useOrg();
 
   const [org, setOrg] = useState<Organization | null>(null);
@@ -82,8 +85,21 @@ export default function OrgManagerDashboardScreen() {
   const [managerPinInput, setManagerPinInput] = useState('');
   const [isSubmittingPayout, setIsSubmittingPayout] = useState(false);
 
-  // Security PIN Reset Modal
+  // Security PIN Reset Modal (email-code flow; the code is only ever sent
+  // to the manager email by the server and is never shown in the app)
   const [showPinResetModal, setShowPinResetModal] = useState(false);
+  const [pinResetStep, setPinResetStep] = useState<'request' | 'confirm'>('request');
+  const [pinResetEmail, setPinResetEmail] = useState('');
+  const [pinResetCode, setPinResetCode] = useState('');
+  const [pinResetNewPin, setPinResetNewPin] = useState('');
+  const [pinResetConfirmPin, setPinResetConfirmPin] = useState('');
+  const [pinResetBusy, setPinResetBusy] = useState(false);
+  const [pinResetError, setPinResetError] = useState<string | null>(null);
+  const [pinResetNotice, setPinResetNotice] = useState<string | null>(null);
+
+  // Claim ownership (signed-in manager links this org to their account)
+  const [claimPinInput, setClaimPinInput] = useState('');
+  const [claimBusy, setClaimBusy] = useState(false);
 
   // Danger Zone Org Deletion Modal
   const [showDeleteOrgModal, setShowDeleteOrgModal] = useState(false);
@@ -581,15 +597,144 @@ export default function OrgManagerDashboardScreen() {
     );
   };
 
-  const handleSendPinResetOtp = async () => {
-    // PIN reset by email code is not implemented on the server yet. Never
-    // generate a code on the phone or display it on screen — that would
-    // let anyone holding the phone reset the manager PIN.
+  const orgApiPost = async (
+    path: string,
+    body: Record<string, unknown>,
+    headers: Record<string, string> = {},
+  ): Promise<any> => {
+    const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60000);
+    try {
+      const resp = await fetch(`${apiBase}/api/organizations/${encodeURIComponent(org?.id ?? '')}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        signal: controller.signal,
+        body: JSON.stringify(body),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        throw new Error(data?.error || data?.message || `The server refused this request (${resp.status}). Nothing was changed.`);
+      }
+      return data;
+    } catch (e: any) {
+      if (e?.name === 'AbortError') {
+        throw new Error('The nascard server took too long to respond (it can take up to a minute to wake up). Nothing was changed — please try again.');
+      }
+      throw e instanceof Error ? e : new Error('Could not reach the nascard server. Nothing was changed.');
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const openPinReset = () => {
+    setPinResetStep('request');
+    setPinResetEmail(org?.managerEmail || '');
+    setPinResetCode('');
+    setPinResetNewPin('');
+    setPinResetConfirmPin('');
+    setPinResetError(null);
+    setPinResetNotice(null);
+    setShowPinResetModal(true);
+  };
+
+  const closePinReset = () => {
+    if (pinResetBusy) return;
     setShowPinResetModal(false);
-    Alert.alert(
-      'Not Available Yet',
-      'Resetting the manager PIN needs a server update (a code emailed to the manager) before it can be done safely, so your PIN was not changed.',
-    );
+    setPinResetCode('');
+    setPinResetNewPin('');
+    setPinResetConfirmPin('');
+    setPinResetError(null);
+    setPinResetNotice(null);
+  };
+
+  const handleRequestPinReset = async () => {
+    const email = pinResetEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setPinResetError('Enter the manager email address for this organization.');
+      return;
+    }
+    setPinResetBusy(true);
+    setPinResetError(null);
+    try {
+      // Server emails a one-time code to the manager email if it matches.
+      // The app never receives or displays the code.
+      await orgApiPost('/manager-pin/reset-request', { email });
+      setPinResetStep('confirm');
+      setPinResetNotice(
+        'If that email is the manager email for this organization, a reset code has been sent to it. Enter the code below — it is never shown in this app.',
+      );
+    } catch (e: any) {
+      setPinResetError(e?.message || 'The reset code could not be requested. Your PIN was not changed.');
+    } finally {
+      setPinResetBusy(false);
+    }
+  };
+
+  const handleConfirmPinReset = async () => {
+    const email = pinResetEmail.trim();
+    const code = pinResetCode.trim();
+    const newPin = pinResetNewPin.trim();
+    if (!code) {
+      setPinResetError('Enter the code that was emailed to the manager.');
+      return;
+    }
+    if (!/^\d{4,8}$/.test(newPin)) {
+      setPinResetError('Choose a new PIN of 4 to 8 digits.');
+      return;
+    }
+    if (newPin !== pinResetConfirmPin.trim()) {
+      setPinResetError('The new PINs do not match.');
+      return;
+    }
+    setPinResetBusy(true);
+    setPinResetError(null);
+    try {
+      await orgApiPost('/manager-pin/reset-confirm', { email, code, newPin });
+      // Keep this screen's copy current so PIN-gated actions here use the
+      // new PIN. (OrgContext's stored copy still needs a refresh — see
+      // phase-2 notes; the server is the authority either way.)
+      setOrg((prev) => (prev ? { ...prev, managerPin: newPin } : prev));
+      await resetManagerPin(String(id), newPin).catch(() => {});
+      setShowPinResetModal(false);
+      setPinResetCode('');
+      setPinResetNewPin('');
+      setPinResetConfirmPin('');
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      Alert.alert('PIN Reset', 'Your manager PIN has been changed. Use the new PIN from now on.');
+    } catch (e: any) {
+      setPinResetError(e?.message || 'The PIN could not be reset. Your current PIN is unchanged.');
+    } finally {
+      setPinResetBusy(false);
+    }
+  };
+
+  const handleClaimOwnership = async () => {
+    if (!org || claimBusy) return;
+    if (!session?.access_token) {
+      Alert.alert('Sign In Required', 'Sign in first, then claim ownership of this organization.');
+      return;
+    }
+    const pin = claimPinInput.trim() || org.managerPin || '';
+    if (!pin) {
+      Alert.alert('Manager PIN Required', 'Enter the current manager PIN to claim ownership.');
+      return;
+    }
+    setClaimBusy(true);
+    try {
+      await orgApiPost(
+        '/claim-ownership',
+        {},
+        { 'x-manager-pin': pin, Authorization: `Bearer ${session.access_token}` },
+      );
+      setClaimPinInput('');
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      Alert.alert('Ownership Claimed', `"${org.name}" is now linked to your signed-in account.`);
+    } catch (e: any) {
+      Alert.alert('Claim Failed', e?.message || 'Ownership was not claimed. Nothing was changed.');
+    } finally {
+      setClaimBusy(false);
+    }
   };
 
   const handleDeleteOrg = async () => {
@@ -1166,7 +1311,7 @@ export default function OrgManagerDashboardScreen() {
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 6 }}>
               <TouchableOpacity
                 style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: colors.card, borderColor: colors.border, borderWidth: 1 }]}
-                onPress={() => setShowPinResetModal(true)}
+                onPress={openPinReset}
               >
                 <Ionicons name="key-outline" size={15} color={colors.foreground} />
                 <Text style={[styles.withdrawActionBtnText, { color: colors.foreground }]}>Reset Security PIN</Text>
@@ -1180,6 +1325,37 @@ export default function OrgManagerDashboardScreen() {
                 <Text style={[styles.withdrawActionBtnText, { color: '#FFFFFF' }]}>Delete Organization</Text>
               </TouchableOpacity>
             </View>
+
+            {session?.access_token ? (
+              <View style={{ gap: 8, marginTop: 6 }}>
+                <Text style={[styles.activeInfoSub, { color: colors.mutedForeground }]}>
+                  Signed in — link this organization to your account so ownership does not depend
+                  only on the manager PIN. The current manager PIN is required.
+                </Text>
+                <TextInput
+                  style={[styles.withdrawInput, { backgroundColor: colors.background, borderColor: colors.border, color: colors.foreground }]}
+                  placeholder={org.managerPin ? 'Manager PIN (blank = use saved PIN)' : 'Current manager PIN'}
+                  placeholderTextColor={colors.mutedForeground}
+                  value={claimPinInput}
+                  onChangeText={setClaimPinInput}
+                  keyboardType="number-pad"
+                  secureTextEntry
+                  accessibilityLabel="Current manager PIN for claiming ownership"
+                />
+                <TouchableOpacity
+                  style={[styles.withdrawActionBtn, { backgroundColor: colors.primary, opacity: claimBusy ? 0.6 : 1 }]}
+                  onPress={handleClaimOwnership}
+                  disabled={claimBusy}
+                  accessibilityLabel="Claim ownership of this organization"
+                  accessibilityRole="button"
+                >
+                  <Ionicons name="person-add-outline" size={15} color={colors.primaryForeground} />
+                  <Text style={[styles.withdrawActionBtnText, { color: colors.primaryForeground }]}>
+                    {claimBusy ? 'Claiming…' : 'Claim Ownership'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
           </View>
       </ScrollView>
 
@@ -1325,7 +1501,7 @@ export default function OrgManagerDashboardScreen() {
             <View style={styles.inputGroup}>
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                 <Text style={[styles.inputLabel, { color: colors.foreground }]}>Manager Security PIN *</Text>
-                <TouchableOpacity onPress={() => setShowPinResetModal(true)}>
+                <TouchableOpacity onPress={openPinReset} accessibilityLabel="Forgot manager PIN, reset by email code" accessibilityRole="button">
                   <Text style={{ fontSize: 11, fontFamily: 'Inter_600SemiBold', color: colors.primary }}>
                     Forgot PIN?
                   </Text>
@@ -1333,7 +1509,7 @@ export default function OrgManagerDashboardScreen() {
               </View>
               <TextInput
                 style={[styles.input, { backgroundColor: colors.background, color: colors.foreground, borderColor: colors.border }]}
-                placeholder="Enter 4-digit PIN (default 1234)"
+                placeholder="Enter manager PIN"
                 placeholderTextColor={colors.mutedForeground}
                 value={managerPinInput}
                 onChangeText={setManagerPinInput}
@@ -1826,12 +2002,12 @@ export default function OrgManagerDashboardScreen() {
           </View>
         </Modal>
 
-        {/* ── Security PIN Reset Modal (not available yet) ── */}
+        {/* ── Security PIN Reset Modal (email code; code never shown here) ── */}
         <Modal
           visible={showPinResetModal}
           transparent
           animationType="slide"
-          onRequestClose={() => setShowPinResetModal(false)}
+          onRequestClose={closePinReset}
         >
           <View style={styles.withdrawModalOverlay}>
             <View style={[styles.withdrawModalCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
@@ -1840,27 +2016,118 @@ export default function OrgManagerDashboardScreen() {
                   <Ionicons name="key-outline" size={20} color={colors.primary} />
                   <Text style={[styles.withdrawModalTitle, { color: colors.foreground }]}>Reset Manager PIN</Text>
                 </View>
-                <TouchableOpacity onPress={() => setShowPinResetModal(false)}>
+                <TouchableOpacity onPress={closePinReset} accessibilityLabel="Close PIN reset" accessibilityRole="button">
                   <Ionicons name="close" size={20} color={colors.mutedForeground} />
                 </TouchableOpacity>
               </View>
 
-              <Text style={[styles.withdrawModalSub, { color: colors.mutedForeground, marginBottom: 10 }]}>
-                PIN reset by emailed code is not available yet. It needs a server update so the code
-                is sent to the manager email ({org.managerEmail || 'not set'}) and never shown on
-                this screen. Your current PIN is unchanged.
-              </Text>
-              <TouchableOpacity
-                style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 8 }]}
-                onPress={handleSendPinResetOtp}
-                activeOpacity={0.85}
-                accessibilityLabel="Close PIN reset"
-                accessibilityRole="button"
-              >
-                <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>
-                  Got It
-                </Text>
-              </TouchableOpacity>
+              {pinResetStep === 'request' ? (
+                <>
+                  <Text style={[styles.withdrawModalSub, { color: colors.mutedForeground, marginBottom: 10 }]}>
+                    A one-time code will be emailed to the manager email for this organization.
+                    The code is never shown in this app — only whoever controls that inbox can reset the PIN.
+                  </Text>
+                  <Text style={[styles.inputLabel, { color: colors.foreground }]}>Manager email</Text>
+                  <TextInput
+                    style={[styles.withdrawInput, { backgroundColor: colors.background, borderColor: colors.border, color: colors.foreground }]}
+                    placeholder="manager@example.com"
+                    placeholderTextColor={colors.mutedForeground}
+                    value={pinResetEmail}
+                    onChangeText={setPinResetEmail}
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!pinResetBusy}
+                    accessibilityLabel="Manager email for PIN reset code"
+                  />
+                  {pinResetError ? (
+                    <Text style={{ color: '#EF4444', fontSize: 13, fontFamily: 'Inter_500Medium' }}>{pinResetError}</Text>
+                  ) : null}
+                  <TouchableOpacity
+                    style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 8, opacity: pinResetBusy ? 0.6 : 1 }]}
+                    onPress={handleRequestPinReset}
+                    disabled={pinResetBusy}
+                    activeOpacity={0.85}
+                    accessibilityLabel="Email me a PIN reset code"
+                    accessibilityRole="button"
+                  >
+                    <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>
+                      {pinResetBusy ? 'Sending…' : 'Email Reset Code'}
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <>
+                  {pinResetNotice ? (
+                    <Text style={[styles.withdrawModalSub, { color: colors.mutedForeground, marginBottom: 10 }]}>
+                      {pinResetNotice}
+                    </Text>
+                  ) : null}
+                  <Text style={[styles.inputLabel, { color: colors.foreground }]}>Code from email</Text>
+                  <TextInput
+                    style={[styles.withdrawInput, { backgroundColor: colors.background, borderColor: colors.border, color: colors.foreground }]}
+                    placeholder="Enter the emailed code"
+                    placeholderTextColor={colors.mutedForeground}
+                    value={pinResetCode}
+                    onChangeText={setPinResetCode}
+                    keyboardType="number-pad"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!pinResetBusy}
+                    accessibilityLabel="PIN reset code from email"
+                  />
+                  <Text style={[styles.inputLabel, { color: colors.foreground }]}>New PIN (4–8 digits)</Text>
+                  <TextInput
+                    style={[styles.withdrawInput, { backgroundColor: colors.background, borderColor: colors.border, color: colors.foreground }]}
+                    placeholder="New manager PIN"
+                    placeholderTextColor={colors.mutedForeground}
+                    value={pinResetNewPin}
+                    onChangeText={setPinResetNewPin}
+                    keyboardType="number-pad"
+                    secureTextEntry
+                    editable={!pinResetBusy}
+                    accessibilityLabel="New manager PIN"
+                  />
+                  <Text style={[styles.inputLabel, { color: colors.foreground }]}>Confirm new PIN</Text>
+                  <TextInput
+                    style={[styles.withdrawInput, { backgroundColor: colors.background, borderColor: colors.border, color: colors.foreground }]}
+                    placeholder="Repeat new PIN"
+                    placeholderTextColor={colors.mutedForeground}
+                    value={pinResetConfirmPin}
+                    onChangeText={setPinResetConfirmPin}
+                    keyboardType="number-pad"
+                    secureTextEntry
+                    editable={!pinResetBusy}
+                    accessibilityLabel="Confirm new manager PIN"
+                  />
+                  {pinResetError ? (
+                    <Text style={{ color: '#EF4444', fontSize: 13, fontFamily: 'Inter_500Medium' }}>{pinResetError}</Text>
+                  ) : null}
+                  <TouchableOpacity
+                    style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 8, opacity: pinResetBusy ? 0.6 : 1 }]}
+                    onPress={handleConfirmPinReset}
+                    disabled={pinResetBusy}
+                    activeOpacity={0.85}
+                    accessibilityLabel="Confirm PIN reset"
+                    accessibilityRole="button"
+                  >
+                    <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>
+                      {pinResetBusy ? 'Resetting…' : 'Reset PIN'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => { setPinResetStep('request'); setPinResetError(null); setPinResetNotice(null); }}
+                    disabled={pinResetBusy}
+                    accessibilityLabel="Request a new reset code"
+                    accessibilityRole="button"
+                    style={{ alignItems: 'center', paddingVertical: 6 }}
+                  >
+                    <Text style={{ color: colors.primary, fontSize: 13, fontFamily: 'Inter_600SemiBold' }}>
+                      Didn&apos;t get a code? Request another
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              )}
             </View>
           </View>
         </Modal>

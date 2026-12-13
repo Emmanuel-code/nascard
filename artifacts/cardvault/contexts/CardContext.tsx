@@ -2,9 +2,25 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { Card, ProfileType } from '@/types/card';
 import { getDaysUntilExpiry } from '@/types/card';
+import {
+  VAULT_CARDS_KEY,
+  decryptVaultJson,
+  encryptVaultJson,
+  isVaultEncryptionAvailable,
+} from '@/lib/vaultCrypto';
 
+// Native: cards live encrypted under VAULT_CARDS_KEY (@nascard:cards_enc_v3),
+// key wrapped in expo-secure-store (see lib/vaultCrypto.ts). CARDS_KEY /
+// CARDS_KEY_LEGACY are the old plaintext keys, read once for migration and
+// deleted only after the encrypted copy is written and verified.
+// Web: SecureStore is unavailable, so cards stay plaintext in AsyncStorage
+// (localStorage) under CARDS_KEY. That is an honest fallback — the vault is
+// NOT encrypted on web and must not be described as encrypted there.
 const CARDS_KEY = '@nascard:cards_v2';
 const CARDS_KEY_LEGACY = '@nascard:cards';
+// Raw corrupt vault data is copied here before any later write may replace
+// it, so corruption is never a silent wipe.
+const VAULT_CORRUPT_BACKUP_KEY = '@nascard:cards_enc_v3_corrupt_backup';
 const SEEDED_SAMPLES_KEY = '@nascard:seeded_samples_v1';
 const DEBOUNCE_MS = 600;
 
@@ -30,6 +46,13 @@ const SHOW_DEMO_CARDS = false;
 interface CardContextValue {
   cards: Card[];
   isLoading: boolean;
+  // Non-null when the stored vault could not be opened/written (corruption,
+  // secure-storage failure, failed migration). Cards are empty in that state
+  // but the raw stored data is preserved, never silently wiped.
+  vaultError: string | null;
+  // True only where the at-rest vault is actually encrypted (native).
+  // False on web — UI copy must not claim encryption there.
+  vaultEncrypted: boolean;
   addCard: (card: Omit<Card, 'id' | 'createdAt' | 'updatedAt'>) => Promise<Card>;
   updateCard: (id: string, updates: Partial<Card>) => Promise<void>;
   deleteCard: (id: string) => Promise<void>;
@@ -159,26 +182,133 @@ const INITIAL_SAMPLE_CARDS: Card[] = [
 export function CardProvider({ children }: { children: React.ReactNode }) {
   const [cards, setCards] = useState<Card[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [vaultError, setVaultError] = useState<string | null>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingCards = useRef<Card[] | null>(null);
+  // Raw stored value that failed to open. Kept so the first later write
+  // copies it to VAULT_CORRUPT_BACKUP_KEY instead of overwriting it.
+  const corruptRaw = useRef<string | null>(null);
+  const vaultEncrypted = isVaultEncryptionAvailable();
+
+  // Write cards to storage: encrypted envelope on native, plaintext JSON on
+  // web (see fallback note at the top of this file). Throws on failure so
+  // callers can surface it; never falls back to plaintext on native.
+  const writeCards = useCallback(async (cardsToSave: Card[]) => {
+    if (corruptRaw.current) {
+      const existingBackup = await AsyncStorage.getItem(VAULT_CORRUPT_BACKUP_KEY).catch(
+        () => null,
+      );
+      if (!existingBackup) {
+        await AsyncStorage.setItem(VAULT_CORRUPT_BACKUP_KEY, corruptRaw.current);
+      }
+      corruptRaw.current = null;
+    }
+    if (vaultEncrypted) {
+      const envelope = await encryptVaultJson(JSON.stringify(cardsToSave));
+      await AsyncStorage.setItem(VAULT_CARDS_KEY, envelope);
+    } else {
+      await AsyncStorage.setItem(CARDS_KEY, JSON.stringify(cardsToSave));
+    }
+  }, [vaultEncrypted]);
 
   useEffect(() => {
     async function loadCards() {
       try {
-        let raw = await AsyncStorage.getItem(CARDS_KEY);
-        if (!raw) {
-          const legacyRaw = await AsyncStorage.getItem(CARDS_KEY_LEGACY);
-          if (legacyRaw) {
-            raw = legacyRaw;
-            await AsyncStorage.setItem(CARDS_KEY, legacyRaw);
-            await AsyncStorage.removeItem(CARDS_KEY_LEGACY);
-          }
-        }
-
         let loadedCards: Card[] = [];
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
+        let needsWrite = false;
+
+        if (vaultEncrypted) {
+          const encryptedRaw = await AsyncStorage.getItem(VAULT_CARDS_KEY);
+          if (encryptedRaw) {
+            // Throws VaultCorruptionError on damage/MAC failure — handled
+            // below by preserving the raw value and surfacing vaultError.
+            try {
+              const parsed = JSON.parse(await decryptVaultJson(encryptedRaw));
+              if (!Array.isArray(parsed)) {
+                throw new Error('Decrypted vault is not a card list.');
+              }
+              loadedCards = parsed;
+              // Encrypted copy verified — remove any plaintext left behind
+              // by an interrupted migration so cards never sit in both.
+              await AsyncStorage.multiRemove([CARDS_KEY, CARDS_KEY_LEGACY]).catch(() => {});
+            } catch (err) {
+              corruptRaw.current = encryptedRaw;
+              throw err;
+            }
+          } else {
+            // Migrate plaintext v2/legacy into the encrypted vault. The
+            // plaintext keys are deleted ONLY after the encrypted copy is
+            // written and read back successfully.
+            const [v2Raw, legacyRaw] = await Promise.all([
+              AsyncStorage.getItem(CARDS_KEY),
+              AsyncStorage.getItem(CARDS_KEY_LEGACY),
+            ]);
+            const plaintextRaw = v2Raw ?? legacyRaw;
+            if (plaintextRaw) {
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(plaintextRaw);
+              } catch {
+                corruptRaw.current = plaintextRaw;
+                throw new Error(
+                  'Your saved cards appear to be damaged and could not be opened. Nothing was deleted.',
+                );
+              }
+              if (!Array.isArray(parsed)) {
+                corruptRaw.current = plaintextRaw;
+                throw new Error(
+                  'Your saved cards are in an unrecognised format and could not be opened. Nothing was deleted.',
+                );
+              }
+              loadedCards = parsed;
+              try {
+                const envelope = await encryptVaultJson(JSON.stringify(loadedCards));
+                await AsyncStorage.setItem(VAULT_CARDS_KEY, envelope);
+                const readBack = await AsyncStorage.getItem(VAULT_CARDS_KEY);
+                const verified = readBack ? JSON.parse(await decryptVaultJson(readBack)) : null;
+                if (!Array.isArray(verified) || verified.length !== loadedCards.length) {
+                  throw new Error('Encrypted vault verification failed after migration.');
+                }
+                await AsyncStorage.multiRemove([CARDS_KEY, CARDS_KEY_LEGACY]);
+              } catch (err) {
+                // Cards are loaded in memory; plaintext stays on disk so
+                // nothing is lost, and the next persist retries encryption.
+                console.warn('[CardContext] Vault migration failed, plaintext kept:', err);
+                setVaultError(
+                  'Your cards could not be moved into the encrypted vault yet. They are still saved on this device; please restart the app to try again.',
+                );
+              }
+            } else {
+              needsWrite = true; // fresh install: create the encrypted vault
+            }
+          }
+        } else {
+          // Web plaintext path (honest fallback, not encrypted).
+          let raw = await AsyncStorage.getItem(CARDS_KEY);
+          if (!raw) {
+            const legacyRaw = await AsyncStorage.getItem(CARDS_KEY_LEGACY);
+            if (legacyRaw) {
+              raw = legacyRaw;
+              await AsyncStorage.setItem(CARDS_KEY, legacyRaw);
+              await AsyncStorage.removeItem(CARDS_KEY_LEGACY);
+            }
+          }
+          if (raw) {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              corruptRaw.current = raw;
+              throw new Error(
+                'Your saved cards appear to be damaged and could not be opened. Nothing was deleted.',
+              );
+            }
+            if (!Array.isArray(parsed)) {
+              corruptRaw.current = raw;
+              throw new Error(
+                'Your saved cards are in an unrecognised format and could not be opened. Nothing was deleted.',
+              );
+            }
             loadedCards = parsed;
           }
         }
@@ -189,17 +319,31 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
             loadedCards = [...loadedCards, ...INITIAL_SAMPLE_CARDS];
           }
           await AsyncStorage.setItem(SEEDED_SAMPLES_KEY, 'true');
-          await AsyncStorage.setItem(CARDS_KEY, JSON.stringify(loadedCards));
+          needsWrite = true;
         }
 
         // Force-filter out demo cards on existing installs if SHOW_DEMO_CARDS is false
         if (!SHOW_DEMO_CARDS) {
-          loadedCards = loadedCards.filter((c) => !c.isSample && !c.id.startsWith('sample-'));
+          const filtered = loadedCards.filter(
+            (c) => !c.isSample && !c.id.startsWith('sample-'),
+          );
+          if (filtered.length !== loadedCards.length) needsWrite = true;
+          loadedCards = filtered;
+        }
+
+        if (needsWrite) {
+          await writeCards(loadedCards);
         }
 
         setCards(loadedCards);
-      } catch (err) {
+      } catch (err: any) {
+        // Corruption / secure-storage failure: surface it, keep the raw
+        // stored value untouched, and show an empty vault. Never wipe.
         console.warn('[CardContext] Failed to load cards:', err);
+        setVaultError(
+          err?.message ||
+            'Your saved cards could not be opened. Nothing was deleted; please restart the app.',
+        );
         setCards([]);
       } finally {
         setIsLoading(false);
@@ -212,29 +356,36 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
         clearTimeout(debounceTimer.current);
       }
     };
-  }, []);
+  }, [vaultEncrypted, writeCards]);
 
-  const persist = useCallback(async (updated: Card[]) => {
-    setCards(updated);
-    pendingCards.current = updated;
+  const persist = useCallback(
+    async (updated: Card[]) => {
+      setCards(updated);
+      pendingCards.current = updated;
 
-    if (debounceTimer.current) clearTimeout(debounceTimer.current);
-    debounceTimer.current = setTimeout(async () => {
-      if (pendingCards.current) {
-        const cardsToSave = pendingCards.current;
-        pendingCards.current = null;
+      if (debounceTimer.current) clearTimeout(debounceTimer.current);
+      debounceTimer.current = setTimeout(async () => {
+        if (pendingCards.current) {
+          const cardsToSave = pendingCards.current;
+          pendingCards.current = null;
 
-        try {
-          await AsyncStorage.setItem(CARDS_KEY, JSON.stringify(cardsToSave));
-        } catch (err) {
-          console.warn('[CardContext] Failed to persist cards:', err);
+          try {
+            await writeCards(cardsToSave);
+            setVaultError(null);
+          } catch (err: any) {
+            console.warn('[CardContext] Failed to persist cards:', err);
+            setVaultError(
+              'Your latest card changes could not be saved to the vault on this device. Keep the app open and try again.',
+            );
+          }
+
+          // Cloud sync is disabled until authenticated cloud backup ships;
+          // cards stay on this device (use the password-encrypted file backup).
         }
-
-        // Cloud sync is disabled until authenticated cloud backup ships;
-        // cards stay on this device (use the password-encrypted file backup).
-      }
-    }, DEBOUNCE_MS);
-  }, []);
+      }, DEBOUNCE_MS);
+    },
+    [writeCards],
+  );
 
   const addCard = useCallback(
     async (data: any): Promise<Card> => {
@@ -375,6 +526,8 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
       value={{
         cards,
         isLoading,
+        vaultError,
+        vaultEncrypted,
         addCard,
         updateCard,
         deleteCard,

@@ -9,11 +9,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import React, { useEffect, useRef, useState } from 'react';
-import { AppState, AppStateStatus, Modal, Platform } from 'react-native';
+import { ActivityIndicator, AppState, AppStateStatus, Modal, Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { LockScreen } from '@/components/LockScreen';
-import { BACKGROUND_LOCK_GRACE_PERIOD_MS, isAppLockPaused } from '@/lib/appLock';
+import { isAppLockPaused } from '@/lib/appLock';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { OfflineBanner } from '@/components/OfflineBanner';
 import { CardProvider, useCards } from '@/contexts/CardContext';
@@ -48,6 +48,7 @@ function RootLayoutNav() {
         options={{ presentation: 'fullScreenModal' }}
       />
       <Stack.Screen name="share/[token]" />
+      <Stack.Screen name="backup" options={{ presentation: 'modal' }} />
       <Stack.Screen name="org" />
     </Stack>
   );
@@ -56,18 +57,28 @@ function RootLayoutNav() {
 function AppLockGate({ children }: { children: React.ReactNode }) {
   const { profile, isLoading } = useProfile();
   const { cards } = useCards();
-  const [locked, setLocked] = useState(false);
-  const [hasUnlockedInitial, setHasUnlockedInitial] = useState(false);
+  // Fail closed: until the profile has loaded and the initial lock decision
+  // is made, the state is 'unknown' and NO vault/children UI is rendered
+  // (previously children rendered first and the lock modal appeared after,
+  // flashing the vault on cold launch).
+  const [lockState, setLockState] = useState<'unknown' | 'locked' | 'unlocked'>('unknown');
+  // True once the initial gate has been passed (unlocked, or lock was off).
+  // After that, a background re-lock uses the modal so navigation state is
+  // preserved; before that, children are never mounted at all.
+  const [initialGatePassed, setInitialGatePassed] = useState(false);
   const appState = useRef<AppStateStatus>(AppState.currentState);
   const lastBackgroundTime = useRef<number | null>(null);
 
-  // Set up initial lock on cold launch only if AppLock is explicitly enabled
+  // Initial lock decision on cold launch, once the profile is known.
   useEffect(() => {
-    if (isLoading) return;
-    if (profile.appLockEnabled && Platform.OS !== 'web' && !hasUnlockedInitial) {
-      setLocked(true);
+    if (isLoading || lockState !== 'unknown') return;
+    if (profile.appLockEnabled && Platform.OS !== 'web') {
+      setLockState('locked');
+    } else {
+      setLockState('unlocked');
+      setInitialGatePassed(true);
     }
-  }, [isLoading, profile.appLockEnabled, hasUnlockedInitial]);
+  }, [isLoading, profile.appLockEnabled, lockState]);
 
   // Handle background / foreground transitions with grace period
   useEffect(() => {
@@ -94,7 +105,7 @@ function AppLockGate({ children }: { children: React.ReactNode }) {
           !isAppLockPaused() &&
           elapsed >= gracePeriodMs
         ) {
-          setLocked(true);
+          setLockState('locked');
         }
       }
 
@@ -116,23 +127,47 @@ function AppLockGate({ children }: { children: React.ReactNode }) {
     }
   }, [cards, profile.notificationsEnabled, isLoading]);
 
+  const handleUnlocked = () => {
+    setLockState('unlocked');
+    setInitialGatePassed(true);
+  };
+
+  // Profile not loaded / decision not made yet: blank splash-like view only.
+  if (lockState === 'unknown') {
+    return (
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: '#020817',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+        accessibilityLabel="Loading nascard"
+      >
+        <ActivityIndicator size="large" color="#38BDF8" />
+      </View>
+    );
+  }
+
+  // Locked before the initial gate was ever passed: lock screen alone,
+  // children (the vault) are not mounted underneath it.
+  if (lockState === 'locked' && !initialGatePassed) {
+    return <LockScreen onUnlocked={handleUnlocked} />;
+  }
+
   return (
     <>
+      <OfflineBanner />
       {children}
-      {locked && (
+      {lockState === 'locked' && (
         <Modal
-          visible={locked}
+          visible
           animationType="fade"
           transparent={false}
           statusBarTranslucent
           onRequestClose={() => {}}
         >
-          <LockScreen
-            onUnlocked={() => {
-              setLocked(false);
-              setHasUnlockedInitial(true);
-            }}
-          />
+          <LockScreen onUnlocked={handleUnlocked} />
         </Modal>
       )}
     </>
@@ -177,7 +212,6 @@ export default function RootLayout() {
               <OrgProvider>
                 <AlertProvider>
                   <GestureHandlerRootView style={{ flex: 1 }}>
-                    <OfflineBanner />
                     <AppCore />
                   </GestureHandlerRootView>
                 </AlertProvider>
