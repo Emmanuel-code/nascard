@@ -1935,12 +1935,12 @@ export default function OrgManagerDashboardScreen() {
               </View>
               <TextInput
                 style={[styles.input, { backgroundColor: colors.background, color: colors.foreground, borderColor: colors.border }]}
-                placeholder="Enter 6-digit manager PIN"
+                placeholder="Enter manager PIN (6–8 digits)"
                 placeholderTextColor={colors.mutedForeground}
                 value={managerPinInput}
-                onChangeText={(v) => setManagerPinInput(v.replace(/[^0-9]/g, '').slice(0, 6))}
+                onChangeText={(v) => setManagerPinInput(v.replace(/[^0-9]/g, '').slice(0, 8))}
                 keyboardType="numeric"
-                maxLength={6}
+                maxLength={8}
                 secureTextEntry
                 editable={withdrawalsEnabled !== false && orgRegion !== 'manual'}
                 accessibilityLabel="Manager security PIN"

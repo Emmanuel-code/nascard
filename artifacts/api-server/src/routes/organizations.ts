@@ -20,6 +20,7 @@ import {
   isWeakPin,
   requireDangerousRoutesEnabled,
   requireWithdrawalsEnabled,
+  withdrawalsEnabled,
   requireManagerPin,
   verifyManagerPinAgainstStored,
 } from "../middlewares/auth";
@@ -544,6 +545,7 @@ function managerOrgDTO(org: Organization) {
     managerName: org.managerName,
     managerEmail: org.managerEmail,
     ownershipClaimed: Boolean(org.managerUserId),
+    withdrawalsEnabled: withdrawalsEnabled(),
     // Dashboard aliases (same numbers, explicit names): balance is the
     // net balance, member counts are ACTIVE members only.
     balance: org.netBalance ?? 0,
