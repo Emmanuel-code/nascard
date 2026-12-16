@@ -15,7 +15,10 @@ Paystack test payments. Companion: `docs/PHASE2-DEPLOY.md`
 
 Migrations, in order: `20261213000000_phase2.sql`, then
 `20261216000000_org_identity_payments.sql`, then
-`20261216010000_reaudit_fixes.sql` (re-audit second pass, below).
+`20261216010000_reaudit_fixes.sql` (re-audit second pass, below), then
+`20261216020000_org_create_idempotency.sql` (creation UI/UX pass:
+`organizations.create_idempotency_key` unique index so a create retry
+returns the same org; API falls back gracefully pre-migration).
 Apply migrations BEFORE deploying the matching API code: initialized
 checkout rows and the `partially_refunded` / `refund_pending` ledger
 statuses need the widened status check, and the once-only money RPCs

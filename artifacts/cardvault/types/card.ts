@@ -85,6 +85,7 @@ export interface Organization {
   inviteExpiresAt?: string | null;
   createdAt: string;
   managerPin?: string;
+  createIdempotencyKey?: string;
   totalGrossRevenue?: number;
   platformFeeCollected?: number;
   netBalance?: number;

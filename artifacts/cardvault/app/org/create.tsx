@@ -3,10 +3,12 @@ import { LinearGradient } from 'expo-linear-gradient';
 import * as ImagePicker from 'expo-image-picker';
 import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -65,9 +67,19 @@ export default function CreateOrgScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { createOrg } = useOrg();
-  const { accessToken, user } = useAuth();
+  const { accessToken, user, isLoading: authLoading } = useAuth();
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [maxStep, setMaxStep] = useState<1 | 2 | 3 | 4>(1);
+  const [draftLoaded, setDraftLoaded] = useState(false);
+  const [fieldsEdited, setFieldsEdited] = useState(false);
+  const [themeEdited, setThemeEdited] = useState(false);
+  const [errors, setErrors] = useState<Record<string,string>>({});
+  const [editingFieldKey, setEditingFieldKey] = useState<string | null>(null);
+  const [deletedField, setDeletedField] = useState<{field: CustomFieldSchema; index: number} | null>(null);
+  const [createRequestId, setCreateRequestId] = useState('');
+  const [draftPin, setDraftPin] = useState('');
+  const scrollRef = useRef<ScrollView>(null);
 
   // Form State
   const [name, setName] = useState('');
@@ -78,9 +90,8 @@ export default function CreateOrgScreen() {
   // Session may load after mount; prefill once it does (manager email must
   // be the signed-in email).
   useEffect(() => {
-    if (user?.email) setAdminEmail((prev) => prev || user.email!);
+    if (user?.email) setAdminEmail(user.email);
   }, [user?.email]);
-  const [adminPhone, setAdminPhone] = useState('');
 
   // Step 2 State: Member Requirements & Custom Fields
   const [requirePhoto, setRequirePhoto] = useState(true);
@@ -94,7 +105,7 @@ export default function CreateOrgScreen() {
   const [newFieldType, setNewFieldType] = useState<'text' | 'number' | 'email' | 'phone' | 'date'>('text');
 
   // Step 3 State: Theme & Branding
-  const [selectedTheme, setSelectedTheme] = useState(THEME_PRESETS[0]!);
+  const [selectedTheme, setSelectedTheme] = useState(THEME_PRESETS[4] || THEME_PRESETS[0]!);
   const [logoUri, setLogoUri] = useState<string | null>(null);
 
   // Step 4 State: Billing & Launch
@@ -109,10 +120,67 @@ export default function CreateOrgScreen() {
   const [pinCopied, setPinCopied] = useState(false);
   const [inviteCopied, setInviteCopied] = useState(false);
 
+  const DRAFT_KEY = '@nascard:org_create_draft_v1';
+  const isDirty = !!(name.trim() || description.trim() || adminName.trim() || logoUri || parseFloat(membershipFee) > 0 || step > 1);
+  useEffect(() => {
+    (async () => {
+      try {
+        const raw = await AsyncStorage.getItem(DRAFT_KEY);
+        if (raw) {
+          const d = JSON.parse(raw);
+          if (d && typeof d === 'object') {
+            if (d.name) setName(d.name); if (d.category) setCategory(d.category);
+            if (d.description) setDescription(d.description); if (d.adminName) setAdminName(d.adminName);
+            if (typeof d.requirePhoto === 'boolean') setRequirePhoto(d.requirePhoto);
+            if (d.idGenerationMode) setIdGenerationMode(d.idGenerationMode);
+            if (Array.isArray(d.customFields) && d.customFields.length) setCustomFields(d.customFields);
+            const t = THEME_PRESETS.find((x) => x.name === d.themeName); if (t) setSelectedTheme(t);
+            if (d.logoUri) setLogoUri(d.logoUri);
+            if (d.membershipFee) setMembershipFee(d.membershipFee);
+            if (d.feeInterval) setFeeInterval(d.feeInterval);
+            if (d.orgTier) setOrgTier(d.orgTier);
+            if (d.planBillingCycle) setPlanBillingCycle(d.planBillingCycle);
+            if (d.step >= 1 && d.step <= 4) { setStep(d.step); setMaxStep(d.step); }
+            if (d.createRequestId) setCreateRequestId(d.createRequestId);
+            if (d.draftPin) setDraftPin(d.draftPin);
+            setFieldsEdited(!!d.fieldsEdited); setThemeEdited(!!d.themeEdited);
+          }
+        }
+      } catch {}
+      setDraftLoaded(true);
+    })();
+  }, []);
+  useEffect(() => {
+    if (!draftLoaded) return;
+    const t = setTimeout(() => {
+      AsyncStorage.setItem(DRAFT_KEY, JSON.stringify({name, category, description, adminName, requirePhoto, idGenerationMode, customFields, themeName: selectedTheme.name, logoUri, membershipFee, feeInterval, orgTier, planBillingCycle, step, createRequestId, draftPin, fieldsEdited, themeEdited})).catch(() => {});
+    }, 400);
+    return () => clearTimeout(t);
+  }, [draftLoaded, name, category, description, adminName, requirePhoto, idGenerationMode, customFields, selectedTheme, logoUri, membershipFee, feeInterval, orgTier, planBillingCycle, step, createRequestId, draftPin, fieldsEdited, themeEdited]);
+  const clearDraft = () => { AsyncStorage.removeItem(DRAFT_KEY).catch(() => {}); };
+  const confirmLeave = () => {
+    if (isSubmitting) return;
+    if (!isDirty) { router.back(); return; }
+    Alert.alert('Leave creation?', 'Your draft is saved on this device, so you can finish later.', [
+      { text: 'Stay', style: 'cancel' },
+      { text: 'Discard Draft', style: 'destructive', onPress: () => { clearDraft(); router.back(); } },
+      { text: 'Keep Draft & Leave', onPress: () => router.back() },
+    ]);
+  };
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (createdNotice || isSubmitting) return true;
+      if (step > 1) { setStep((step - 1) as any); return true; }
+      confirmLeave(); return true;
+    });
+    return () => sub.remove();
+  }, [step, isSubmitting, createdNotice, isDirty]);
+
+
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
   const bottomPad = Platform.OS === 'web' ? 34 : Math.max(insets.bottom, 20);
 
-  const handleCategoryChange = (cat: 'school' | 'gym' | 'corporate' | 'community' | 'church' | 'event') => {
+  const applyCategoryPreset = (cat: 'school' | 'gym' | 'corporate' | 'community' | 'church' | 'event') => {
     setCategory(cat);
     if (cat === 'school') {
       setSelectedTheme(THEME_PRESETS[4] || THEME_PRESETS[0]!);
@@ -153,23 +221,43 @@ export default function CreateOrgScreen() {
     }
   };
 
-  const addCustomField = () => {
-    if (!newFieldLabel.trim()) {
-      Alert.alert('Field Label Required', 'Please enter a title for the required member field.');
+  const handleCategoryChange = (cat: typeof category) => {
+    if (cat === category) return;
+    if (fieldsEdited || themeEdited) {
+      Alert.alert('Change category?', 'Applying the new category preset would replace your edited member fields and theme.', [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Keep My Fields & Theme', onPress: () => setCategory(cat) },
+        { text: 'Apply Preset', onPress: () => { applyCategoryPreset(cat); setFieldsEdited(false); setThemeEdited(false); } },
+      ]);
       return;
     }
-    const newField: CustomFieldSchema = {
-      key: `field_${Date.now()}`,
-      label: newFieldLabel.trim(),
-      type: newFieldType,
-      required: newFieldRequired,
-    };
-    setCustomFields([...customFields, newField]);
-    setNewFieldLabel('');
+    applyCategoryPreset(cat);
   };
 
+  const addCustomField = () => {
+    const label = newFieldLabel.trim();
+    if (!label) { setErrors((e) => ({ ...e, newField: 'Enter a field title.' })); return; }
+    if (customFields.some((f) => f.key !== editingFieldKey && f.label.trim().toLowerCase() === label.toLowerCase())) { setErrors((e) => ({ ...e, newField: 'A field with this title already exists.' })); return; }
+    if (!editingFieldKey && customFields.length >= 10) { setErrors((e) => ({ ...e, newField: 'Maximum 10 member fields.' })); return; }
+    setErrors((e) => ({ ...e, newField: '' }));
+    if (editingFieldKey) {
+      setCustomFields(customFields.map((f) => f.key === editingFieldKey ? { ...f, label, type: newFieldType, required: newFieldRequired } : f));
+      setEditingFieldKey(null);
+    } else {
+      setCustomFields([...customFields, { key: `field_${Date.now()}`, label, type: newFieldType, required: newFieldRequired }]);
+    }
+    setFieldsEdited(true); setNewFieldLabel('');
+  };
+  const editCustomField = (f: CustomFieldSchema) => { setEditingFieldKey(f.key); setNewFieldLabel(f.label); setNewFieldType(f.type); setNewFieldRequired(f.required); };
+  const moveCustomField = (index: number, dir: -1 | 1) => {
+    const j = index + dir; if (j < 0 || j >= customFields.length) return;
+    const next = [...customFields]; const tmp = next[index]!; next[index] = next[j]!; next[j] = tmp;
+    setCustomFields(next); setFieldsEdited(true);
+  };
   const removeCustomField = (key: string) => {
-    setCustomFields(customFields.filter((f) => f.key !== key));
+    const index = customFields.findIndex((f) => f.key === key); if (index < 0) return;
+    setDeletedField({ field: customFields[index]!, index });
+    setCustomFields(customFields.filter((f) => f.key !== key)); setFieldsEdited(true);
   };
 
   const handlePickLogo = async () => {
@@ -194,23 +282,34 @@ export default function CreateOrgScreen() {
     }
   };
 
+  const feeNum = parseFloat(membershipFee) || 0;
+  const planAmount = orgTier === 'starter' ? 0 : orgTier === 'pro' ? (planBillingCycle === 'yearly' ? 1430 : 149) : (planBillingCycle === 'yearly' ? 4790 : 499);
+  const feeSummary = feeNum <= 0 ? 'Members join free.' : `Members pay GH₵${feeNum.toLocaleString()} ${feeInterval === 'monthly' ? 'every 30 days' : feeInterval === 'yearly' ? 'every year' : feeInterval === 'one_time' ? 'once, for a lifetime pass' : 'for a lifetime pass'}.`;
   const validateStep = (targetStep: 1 | 2 | 3 | 4): boolean => {
+    const e: Record<string,string> = {};
     if (targetStep > 1) {
-      if (!name.trim()) {
-        Alert.alert('Organization Name Required', 'Please enter your organization name before continuing.');
-        return false;
-      }
-      if (!adminEmail.trim() || !adminEmail.includes('@')) {
-        Alert.alert('Admin Email Required', 'Please enter a valid primary admin email address.');
-        return false;
-      }
+      if (!name.trim()) e.name = 'Organization name is required.';
+      if (!adminName.trim()) e.adminName = 'Admin name is required.';
+      if (!user?.email) e.adminEmail = 'Sign in first — the manager email is your sign-in email.';
     }
+    if (targetStep > 3) {
+      if (membershipFee.trim() && (!/^\d+(\.\d{1,2})?$/.test(membershipFee.trim()) || feeNum > 100000)) e.fee = 'Enter a fee up to GH₵100,000, with at most 2 decimals.';
+    }
+    setErrors((prev) => ({ ...prev, ...e, ...(Object.keys(e).length ? {} : { name: '', adminName: '', fee: '' }) }));
+    if (Object.keys(e).length) { setStep(e.fee && targetStep > 3 && !e.name ? 4 : 1); scrollRef.current?.scrollTo({ y: 0, animated: true }); return false; }
     return true;
   };
-
   const goToStep = (targetStep: 1 | 2 | 3 | 4) => {
-    if (targetStep > step && !validateStep(targetStep)) return;
-    setStep(targetStep);
+    if (isSubmitting) return;
+    if (targetStep > maxStep) return; // no skipping ahead; use Continue
+    setStep(targetStep); scrollRef.current?.scrollTo({ y: 0, animated: false });
+  };
+  const continueStep = () => {
+    if (step === 4) { handleLaunchOrg(); return; }
+    const next = (step + 1) as 2 | 3 | 4;
+    if (!validateStep(next)) return;
+    setMaxStep((m) => (next > m ? next : m)); setStep(next);
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
   };
 
   const handleLaunchOrg = async () => {
@@ -251,18 +350,35 @@ export default function CreateOrgScreen() {
 
     setIsSubmitting(true);
     try {
-      const feeNum = parseFloat(membershipFee) || 0;
-      // Manager PIN chosen here (never a shared default). It is stored on
-      // this device and shown once below so the manager can save it.
-      const managerPin = await generateManagerPin();
+      // Idempotency: same request id + PIN across retries (persisted in
+      // the draft), so a retry after a timeout returns the same org
+      // instead of a duplicate / name-taken dead end.
+      const managerPin = draftPin || (await generateManagerPin());
+      const requestId = createRequestId || `create_${Date.now()}_${Math.floor(Math.random() * 1e9)}`;
+      if (!draftPin) setDraftPin(managerPin);
+      if (!createRequestId) setCreateRequestId(requestId);
+      // Logo: convert the local file to a capped data URI so it actually
+      // reaches the server (a file:// URI is broken on other devices).
+      let logoToSend: string | undefined;
+      if (logoUri) {
+        if (logoUri.startsWith('data:') || logoUri.startsWith('https://')) logoToSend = logoUri;
+        else {
+          try {
+            const { manipulateAsync, SaveFormat } = await import('expo-image-manipulator');
+            const r = await manipulateAsync(logoUri, [{ resize: { width: 512 } }], { compress: 0.8, format: SaveFormat.JPEG, base64: true });
+            if (r.base64 && r.base64.length <= 400000) logoToSend = `data:image/jpeg;base64,${r.base64}`;
+          } catch {}
+        }
+      }
       const created = await createOrg({
         name: name.trim(),
         category,
         description: description.trim(),
-        managerName: adminName.trim() || 'Admin User',
+        managerName: adminName.trim(),
         managerEmail: adminEmail.trim(),
         managerPin,
-        logoUri: logoUri || undefined,
+        logoUri: logoToSend,
+        createIdempotencyKey: requestId,
         primaryColor: selectedTheme.primary,
         secondaryColor: selectedTheme.secondary,
         accentColor: selectedTheme.accent || '#F59E0B',
@@ -284,6 +400,7 @@ export default function CreateOrgScreen() {
 
       // The PIN is presented in a copyable modal below, not buried in a
       // dismissible alert.
+      clearDraft();
       setPinCopied(false);
       setInviteCopied(false);
 
@@ -380,8 +497,8 @@ export default function CreateOrgScreen() {
       }
 
       setCreatedNotice({
-        title: '🎉 Organization Launched!',
-        message: 'Your Pass Creator Studio is live on the Starter plan! Save your manager PIN below — you need it for payouts and manager actions.',
+        title: 'Organization Launched!',
+        message: 'Your organization is live on the Starter plan! Save your manager PIN below — you need it for payouts and manager actions.',
         pin: managerPin,
         inviteCode: created.inviteCode,
         primaryLabel: 'Open Manager Dashboard',
@@ -405,14 +522,65 @@ export default function CreateOrgScreen() {
     >
       {/* Header Bar */}
       <View style={[styles.header, { paddingTop: topPad + 8, borderBottomColor: colors.border }]}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.closeBtn} accessibilityLabel="Close create organization" accessibilityRole="button">
+        <TouchableOpacity onPress={confirmLeave} disabled={isSubmitting} style={styles.closeBtn} accessibilityLabel="Close create organization" accessibilityRole="button">
           <Ionicons name="close" size={22} color={colors.foreground} />
         </TouchableOpacity>
-        <Text style={[styles.headerTitle, { color: colors.foreground }]}>Member Card Studio</Text>
+        <Text style={[styles.headerTitle, { color: colors.foreground }]}>Create Organization</Text>
         <View style={{ width: 24 }} />
       </View>
 
-      {/* ── STICKY LIVE 3D CARD PREVIEW ── */}
+      {/* 4-Step Stepper */}
+      <View style={[styles.stepperContainer, { borderBottomColor: colors.border }]}>
+        {[
+          { num: 1, label: 'Info' },
+          { num: 2, label: 'Fields' },
+          { num: 3, label: 'Design' },
+          { num: 4, label: 'Launch' },
+        ].map((s) => (
+          <TouchableOpacity
+            key={s.num}
+            style={styles.stepItem}
+            disabled={s.num > maxStep || isSubmitting}
+            accessibilityLabel={`Step ${s.num}: ${s.label}${step === s.num ? ', current' : s.num < step ? ', completed' : ''}`}
+            accessibilityRole="button"
+            accessibilityState={{ selected: step === s.num, disabled: s.num > maxStep }}
+            onPress={() => goToStep(s.num as any)}
+          >
+            <View
+              style={[
+                styles.stepBadge,
+                {
+                  backgroundColor: step === s.num ? colors.primary : colors.muted,
+                },
+              ]}
+            >
+              <Text style={[styles.stepBadgeText, { color: step === s.num ? colors.primaryForeground : colors.mutedForeground }]}>
+                {s.num < step ? '✓' : s.num}
+              </Text>
+            </View>
+            <Text
+              style={[
+                styles.stepLabel,
+                {
+                  color: step === s.num ? colors.foreground : colors.mutedForeground,
+                  fontFamily: step === s.num ? 'Inter_700Bold' : 'Inter_400Regular',
+                },
+              ]}
+            >
+              {s.label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      <ScrollView
+        ref={scrollRef}
+        contentContainerStyle={[styles.content, { paddingBottom: 24 }]}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        showsVerticalScrollIndicator={false}
+      >
+      {/* ── COMPACT LIVE PREVIEW (scrolls with form) ── */}
       <View style={[styles.previewSection, { backgroundColor: colors.card, borderColor: colors.border }]}>
         <LinearGradient
           colors={[selectedTheme.primary, selectedTheme.secondary]}
@@ -436,11 +604,11 @@ export default function CreateOrgScreen() {
           {/* Org Title & Name */}
           <View style={styles.cardBodyRow}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.previewOrgName} numberOfLines={1}>
+              <Text style={styles.previewOrgName} numberOfLines={2}>
                 {name.trim() || 'Your Organization Name'}
               </Text>
               <Text style={styles.previewMemberName} numberOfLines={1}>
-                {adminName.trim() || 'Member Full Name'}
+                Member Name (example)
               </Text>
             </View>
 
@@ -456,8 +624,8 @@ export default function CreateOrgScreen() {
             <View style={styles.previewLedgerGrid}>
               {customFields.slice(0, 2).map((f) => (
                 <View key={f.key} style={{ width: '50%' }}>
-                  <Text style={styles.previewLedgerLabel}>{f.label.toUpperCase().slice(0, 14)}</Text>
-                  <Text style={styles.previewLedgerVal}>SAMPLE DATA</Text>
+                  <Text style={styles.previewLedgerLabel}>{f.label.toUpperCase()}</Text>
+                  <Text style={styles.previewLedgerVal}>{f.type === 'phone' ? '024 000 0000' : f.type === 'email' ? 'member@example.com' : f.type === 'date' ? '2026-01-01' : f.type === 'number' ? '1001' : 'Example'}</Text>
                 </View>
               ))}
             </View>
@@ -468,62 +636,37 @@ export default function CreateOrgScreen() {
             <Text style={styles.previewCodeText}>
               {idGenerationMode === 'auto_generated' ? 'ID: AUTO-GENERATED' : 'ID: GHA-2026-XXXX'}
             </Text>
-            <View style={styles.barcodeMock}>
-              <View style={styles.barcodeLine} />
-              <View style={[styles.barcodeLine, { width: 3 }]} />
-              <View style={styles.barcodeLine} />
-              <View style={[styles.barcodeLine, { width: 4 }]} />
-              <View style={styles.barcodeLine} />
+            <View style={[styles.qrMock, { borderColor: selectedTheme.accent || '#F59E0B' }]}>
+              <Ionicons name="qr-code" size={26} color="#FFFFFF" />
             </View>
           </View>
         </LinearGradient>
       </View>
 
-      {/* 4-Step Stepper */}
-      <View style={[styles.stepperContainer, { borderBottomColor: colors.border }]}>
-        {[
-          { num: 1, label: 'Info' },
-          { num: 2, label: 'Fields' },
-          { num: 3, label: 'Design' },
-          { num: 4, label: 'Launch' },
-        ].map((s) => (
-          <TouchableOpacity
-            key={s.num}
-            style={styles.stepItem}
-            onPress={() => goToStep(s.num as any)}
-          >
-            <View
-              style={[
-                styles.stepBadge,
-                {
-                  backgroundColor: step === s.num ? colors.primary : colors.muted,
-                },
-              ]}
-            >
-              <Text style={[styles.stepBadgeText, { color: step === s.num ? colors.primaryForeground : colors.mutedForeground }]}>
-                {s.num}
-              </Text>
-            </View>
-            <Text
-              style={[
-                styles.stepLabel,
-                {
-                  color: step === s.num ? colors.foreground : colors.mutedForeground,
-                  fontFamily: step === s.num ? 'Inter_700Bold' : 'Inter_400Regular',
-                },
-              ]}
-            >
-              {s.label}
-            </Text>
-          </TouchableOpacity>
-        ))}
-      </View>
 
-      <ScrollView
-        contentContainerStyle={[styles.content, { paddingBottom: bottomPad + 180 }]}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-      >
+        {authLoading || !draftLoaded ? (
+          <View style={{ paddingVertical: 40, alignItems: 'center', gap: 12 }}>
+            <ActivityIndicator color={colors.primary} />
+            <Text style={{ color: colors.mutedForeground, fontFamily: 'Inter_400Regular' }}>Loading…</Text>
+          </View>
+        ) : !user ? (
+          <View style={[styles.settingBox, { backgroundColor: colors.card, borderColor: colors.primary, alignItems: 'center', paddingVertical: 28 }]}>
+            <Ionicons name="person-circle-outline" size={44} color={colors.primary} />
+            <Text style={[styles.stepTitle, { color: colors.foreground, textAlign: 'center' }]}>Sign in first</Text>
+            <Text style={[styles.stepSub, { color: colors.mutedForeground, textAlign: 'center' }]}>
+              Creating an organization requires an account, so you can manage it again on any device.
+              Sign in before filling the form — nothing you type will be lost.
+            </Text>
+            <TouchableOpacity
+              onPress={() => router.push({ pathname: '/auth', params: { returnTo: '/org/create' } } as any)}
+              accessibilityLabel="Sign in or create account" accessibilityRole="button"
+              style={{ backgroundColor: colors.primary, paddingHorizontal: 28, minHeight: 50, justifyContent: 'center', borderRadius: 14 }}
+            >
+              <Text style={{ color: colors.primaryForeground, fontFamily: 'Inter_700Bold', fontSize: 15 }}>Sign In / Create Account</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (<>
+
         {/* STEP 1: Basic Info & Category */}
         {step === 1 && (
           <View style={styles.stepContainer}>
@@ -575,28 +718,29 @@ export default function CreateOrgScreen() {
 
             <View style={styles.catGrid}>
               {[
-                { id: 'school', title: '🎓 School / Campus ID' },
-                { id: 'gym', title: '🏋️ Fitness Gym / Sports Club' },
-                { id: 'corporate', title: '🏢 Corporate Office Access' },
-                { id: 'event', title: '🎟️ VIP Event & Concert Ticket' },
-                { id: 'church', title: '⛪ Church & Ministry Member' },
-                { id: 'community', title: '✨ Club & Association' },
+                { id: 'school', title: 'School / Campus ID' },
+                { id: 'gym', title: 'Fitness Gym / Sports Club' },
+                { id: 'corporate', title: 'Corporate Office Access' },
+                { id: 'event', title: 'VIP Event & Concert' },
+                { id: 'church', title: 'Church & Ministry' },
+                { id: 'community', title: 'Club & Association' },
               ].map((c) => {
                 const sel = category === c.id;
                 return (
                   <TouchableOpacity
                     key={c.id}
+                    accessibilityLabel={c.title} accessibilityRole="button" accessibilityState={{ selected: sel }}
                     style={[
                       styles.catCard,
                       {
                         backgroundColor: sel ? colors.primary + '18' : colors.card,
                         borderColor: sel ? colors.primary : colors.border,
-                        borderWidth: sel ? 2 : 1,
+                        borderWidth: 2,
                       },
                     ]}
                     onPress={() => handleCategoryChange(c.id as any)}
                   >
-                    <Text style={[styles.catLabel, { color: colors.foreground }]}>{c.title}</Text>
+                    <Text style={[styles.catLabel, { color: colors.foreground }]}>{sel ? '✓ ' : ''}{c.title}</Text>
                   </TouchableOpacity>
                 );
               })}
@@ -609,8 +753,11 @@ export default function CreateOrgScreen() {
                 placeholder="e.g. Lincoln High School or Apex Fitness"
                 placeholderTextColor={colors.mutedForeground}
                 value={name}
-                onChangeText={setName}
+                onChangeText={(v) => { setName(v); if (errors.name) setErrors((e) => ({ ...e, name: '' })); }}
+                maxLength={80} returnKeyType="next" autoComplete="organization"
+                accessibilityLabel="Organization name"
               />
+              {errors.name ? <Text style={styles.errorText}>{errors.name}</Text> : null}
             </View>
 
             <View style={styles.fieldGroup}>
@@ -633,36 +780,45 @@ export default function CreateOrgScreen() {
                 numberOfLines={3}
                 value={description}
                 onChangeText={setDescription}
+                maxLength={300}
               />
             </View>
 
             <View style={styles.fieldGroup}>
-              <Text style={[styles.label, { color: colors.foreground }]}>Admin Name & Email *</Text>
+              <Text style={[styles.label, { color: colors.foreground }]}>Admin Name *</Text>
               <TextInput
                 style={[styles.input, { backgroundColor: colors.card, color: colors.foreground, borderColor: colors.border, marginBottom: 8 }]}
                 placeholder="Admin Full Name"
                 placeholderTextColor={colors.mutedForeground}
                 value={adminName}
-                onChangeText={setAdminName}
+                onChangeText={(v) => { setAdminName(v); if (errors.adminName) setErrors((e) => ({ ...e, adminName: '' })); }}
+                maxLength={80} returnKeyType="done" autoComplete="name" textContentType="name"
+                accessibilityLabel="Admin name"
               />
+              {errors.adminName ? <Text style={styles.errorText}>{errors.adminName}</Text> : null}
+              <Text style={[styles.label, { color: colors.foreground, marginTop: 6 }]}>Manager Email (your sign-in)</Text>
               <TextInput
                 style={[styles.input, { backgroundColor: colors.card, color: colors.foreground, borderColor: colors.border }]}
                 placeholder="admin@school.edu.gh"
                 placeholderTextColor={colors.mutedForeground}
                 keyboardType="email-address"
                 autoCapitalize="none"
-                value={adminEmail}
-                onChangeText={setAdminEmail}
+                value={user?.email || adminEmail}
+                editable={false}
+                accessibilityLabel="Manager email, locked to your sign-in email"
               />
+              <Text style={[styles.settingSub, { color: colors.mutedForeground }]}>Locked to your sign-in email. Use Switch above to change account.</Text>
             </View>
 
-            <TouchableOpacity
-              style={[styles.nextBtn, { backgroundColor: colors.primary }]}
-              onPress={() => goToStep(2)}
-            >
-              <Text style={[styles.nextBtnText, { color: colors.primaryForeground }]}>Continue to Required Fields</Text>
-              <Ionicons name="arrow-forward" size={18} color={colors.primaryForeground} />
-            </TouchableOpacity>
+            <View style={[styles.addFieldCard, { backgroundColor: colors.card, borderColor: colors.primary }]}>
+              <Text style={[styles.addFieldTitle, { color: colors.foreground }]}>Review before launch</Text>
+              <Text style={[styles.settingSub, { color: colors.foreground }]}>Organization: {name.trim() || '—'} ({category})</Text>
+              <Text style={[styles.settingSub, { color: colors.foreground }]}>Manager: {adminName.trim() || '—'} · {user?.email || ''}</Text>
+              <Text style={[styles.settingSub, { color: colors.foreground }]}>Member fields: {customFields.map((f) => f.label).join(', ') || 'none'}{requirePhoto ? ' · photo required' : ''}</Text>
+              <Text style={[styles.settingSub, { color: colors.foreground }]}>{feeSummary}</Text>
+              <Text style={[styles.settingSub, { color: colors.foreground }]}>Plan: {orgTier === 'starter' ? 'Starter, free' : `${orgTier} ${planBillingCycle}, GH₵${planAmount.toLocaleString()} due after launch`}. Invite link lasts 30 days, then rotate it in the dashboard.</Text>
+              <Text style={[styles.settingSub, { color: colors.foreground, fontFamily: 'Inter_700Bold' }]}>Due today: {planAmount > 0 ? `GH₵${planAmount.toLocaleString()}` : 'GH₵0'}</Text>
+            </View>
           </View>
         )}
 
@@ -680,7 +836,7 @@ export default function CreateOrgScreen() {
                 <Text style={[styles.settingTitle, { color: colors.foreground }]}>Require Passport Photo</Text>
                 <Text style={[styles.settingSub, { color: colors.mutedForeground }]}>Members must upload a headshot photo for ID verification.</Text>
               </View>
-              <Switch value={requirePhoto} onValueChange={setRequirePhoto} trackColor={{ true: colors.primary }} />
+              <Switch value={requirePhoto} onValueChange={(v) => { setRequirePhoto(v); setFieldsEdited(true); }} trackColor={{ true: colors.primary }} accessibilityLabel="Require passport photo" />
             </View>
 
             {/* ID Generation Mode */}
@@ -688,7 +844,7 @@ export default function CreateOrgScreen() {
               <Text style={[styles.settingTitle, { color: colors.foreground }]}>Member ID Number Mode</Text>
               <View style={styles.modeGrid}>
                 <TouchableOpacity
-                  onPress={() => setIdGenerationMode('member_provided')}
+                  onPress={() => { setIdGenerationMode('member_provided'); setFieldsEdited(true); }} accessibilityLabel="Member-provided ID" accessibilityRole="button" accessibilityState={{ selected: idGenerationMode === 'member_provided' }}
                   style={[
                     styles.modeOption,
                     {
@@ -702,7 +858,7 @@ export default function CreateOrgScreen() {
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  onPress={() => setIdGenerationMode('auto_generated')}
+                  onPress={() => { setIdGenerationMode('auto_generated'); setFieldsEdited(true); }} accessibilityLabel="Auto-generated ID" accessibilityRole="button" accessibilityState={{ selected: idGenerationMode === 'auto_generated' }}
                   style={[
                     styles.modeOption,
                     {
@@ -717,34 +873,71 @@ export default function CreateOrgScreen() {
               </View>
             </View>
 
+            {idGenerationMode === 'member_provided' && customFields.some((f) => /\bid\b|index|student|member|employee|ticket/i.test(f.label)) ? (
+              <Text style={[styles.settingSub, { color: colors.mutedForeground }]}>
+                Note: members will type their existing ID number for the ID field below — that is their member ID, so they are not asked twice.
+              </Text>
+            ) : null}
+
             {/* Custom Field List Builder */}
             <View style={styles.fieldSection}>
               <Text style={[styles.label, { color: colors.foreground }]}>Form Input Fields Required from Members</Text>
 
-              {customFields.map((f) => (
+              {customFields.map((f, idx) => (
                 <View key={f.key} style={[styles.fieldRow, { backgroundColor: colors.card, borderColor: colors.border }]}>
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.fieldRowTitle, { color: colors.foreground }]}>{f.label}</Text>
                     <Text style={[styles.fieldRowSub, { color: colors.mutedForeground }]}>
-                      Type: {f.type.toUpperCase()} · {f.required ? 'REQUIRED ⚠️' : 'OPTIONAL'}
+                      Type: {f.type.toUpperCase()} · {f.required ? 'REQUIRED' : 'OPTIONAL'}
                     </Text>
                   </View>
-                  <TouchableOpacity onPress={() => removeCustomField(f.key)} style={styles.removeBtn}>
+                  <TouchableOpacity onPress={() => moveCustomField(idx, -1)} disabled={idx === 0} style={styles.iconBtn} accessibilityLabel={`Move ${f.label} up`} accessibilityRole="button">
+                    <Ionicons name="chevron-up" size={18} color={idx === 0 ? colors.mutedForeground : colors.foreground} />
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => moveCustomField(idx, 1)} disabled={idx === customFields.length - 1} style={styles.iconBtn} accessibilityLabel={`Move ${f.label} down`} accessibilityRole="button">
+                    <Ionicons name="chevron-down" size={18} color={idx === customFields.length - 1 ? colors.mutedForeground : colors.foreground} />
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => editCustomField(f)} style={styles.iconBtn} accessibilityLabel={`Edit ${f.label}`} accessibilityRole="button">
+                    <Ionicons name="pencil-outline" size={18} color={colors.primary} />
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => removeCustomField(f.key)} style={styles.iconBtn} accessibilityLabel={`Delete ${f.label}`} accessibilityRole="button">
                     <Ionicons name="trash-outline" size={18} color="#EF4444" />
                   </TouchableOpacity>
                 </View>
               ))}
 
+              {deletedField ? (
+                <View style={[styles.settingRow, { backgroundColor: colors.card, borderColor: colors.border }]}>
+                  <Text style={[styles.settingSub, { color: colors.foreground, flex: 1 }]}>Deleted “{deletedField.field.label}”.</Text>
+                  <TouchableOpacity style={styles.iconBtn} accessibilityLabel="Undo delete field" accessibilityRole="button"
+                    onPress={() => { const next = [...customFields]; next.splice(Math.min(deletedField.index, next.length), 0, deletedField.field); setCustomFields(next); setDeletedField(null); }}>
+                    <Text style={{ color: colors.primary, fontFamily: 'Inter_700Bold' }}>Undo</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : null}
+
               {/* Add New Custom Field Control */}
               <View style={[styles.addFieldCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-                <Text style={[styles.addFieldTitle, { color: colors.foreground }]}>+ Add New Custom Member Field</Text>
+                <Text style={[styles.addFieldTitle, { color: colors.foreground }]}>{editingFieldKey ? 'Edit Member Field' : '+ Add New Custom Member Field'} ({customFields.length}/10)</Text>
                 <TextInput
                   style={[styles.input, { backgroundColor: colors.background, color: colors.foreground, borderColor: colors.border }]}
                   placeholder="Field Title (e.g. Faculty, Locker #, Year)"
                   placeholderTextColor={colors.mutedForeground}
                   value={newFieldLabel}
                   onChangeText={setNewFieldLabel}
+                  maxLength={60} returnKeyType="done" onSubmitEditing={addCustomField}
+                  accessibilityLabel="New field title"
                 />
+                {errors.newField ? <Text style={styles.errorText}>{errors.newField}</Text> : null}
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                  {(['text','number','email','phone','date'] as const).map((t) => (
+                    <TouchableOpacity key={t} onPress={() => setNewFieldType(t)}
+                      accessibilityLabel={`Field type ${t}`} accessibilityRole="button" accessibilityState={{ selected: newFieldType === t }}
+                      style={[styles.chip, { borderColor: newFieldType === t ? colors.primary : colors.border, backgroundColor: newFieldType === t ? colors.primary + '20' : colors.background }]}>
+                      <Text style={{ color: colors.foreground, fontFamily: 'Inter_600SemiBold', fontSize: 13 }}>{t}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
 
                 <View style={styles.addFieldFooter}>
                   <TouchableOpacity
@@ -760,19 +953,12 @@ export default function CreateOrgScreen() {
 
                   <TouchableOpacity onPress={addCustomField} style={[styles.addFieldBtn, { backgroundColor: colors.primary }]}>
                     <Ionicons name="add" size={18} color={colors.primaryForeground} />
-                    <Text style={[styles.addFieldBtnText, { color: colors.primaryForeground }]}>Add Field</Text>
+                    <Text style={[styles.addFieldBtnText, { color: colors.primaryForeground }]}>{editingFieldKey ? 'Save Field' : 'Add Field'}</Text>
                   </TouchableOpacity>
                 </View>
               </View>
             </View>
 
-            <TouchableOpacity
-              style={[styles.nextBtn, { backgroundColor: colors.primary, marginTop: 10 }]}
-              onPress={() => validateStep(2) && goToStep(3)}
-            >
-              <Text style={[styles.nextBtnText, { color: colors.primaryForeground }]}>Continue to Live Design</Text>
-              <Ionicons name="arrow-forward" size={18} color={colors.primaryForeground} />
-            </TouchableOpacity>
           </View>
         )}
 
@@ -782,15 +968,25 @@ export default function CreateOrgScreen() {
             <Text style={[styles.stepTitle, { color: colors.foreground }]}>3. Card Theme & Branding</Text>
 
             {/* Logo Upload */}
-            <TouchableOpacity
-              style={[styles.uploadLogoBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
-              onPress={handlePickLogo}
-            >
-              <Ionicons name="cloud-upload-outline" size={22} color={colors.primary} />
-              <Text style={[styles.uploadLogoText, { color: colors.foreground }]}>
-                {logoUri ? 'Logo Uploaded ✓ (Tap to change)' : 'Upload Organization Logo (Square PNG)'}
-              </Text>
-            </TouchableOpacity>
+            <View style={[styles.uploadLogoBtn, { backgroundColor: colors.card, borderColor: colors.border }]}>
+              {logoUri ? <Image source={{ uri: logoUri }} style={{ width: 48, height: 48, borderRadius: 10 }} contentFit="contain" /> : <Ionicons name="image-outline" size={26} color={colors.primary} />}
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.uploadLogoText, { color: colors.foreground }]}>
+                  {logoUri ? 'Logo selected' : 'Select Organization Logo'}
+                </Text>
+                <Text style={[styles.settingSub, { color: colors.mutedForeground }]}>
+                  {logoUri ? 'It uploads when you launch. Square image works best.' : 'Optional. Square image works best.'}
+                </Text>
+              </View>
+              <TouchableOpacity onPress={handlePickLogo} style={styles.chip} accessibilityLabel={logoUri ? 'Change logo' : 'Select logo'} accessibilityRole="button">
+                <Text style={{ color: colors.primary, fontFamily: 'Inter_700Bold' }}>{logoUri ? 'Change' : 'Select'}</Text>
+              </TouchableOpacity>
+              {logoUri ? (
+                <TouchableOpacity onPress={() => setLogoUri(null)} style={styles.chip} accessibilityLabel="Remove logo" accessibilityRole="button">
+                  <Text style={{ color: '#EF4444', fontFamily: 'Inter_700Bold' }}>Remove</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
 
             {/* Theme Swatches */}
             <Text style={[styles.label, { color: colors.foreground, marginTop: 14 }]}>Color Theme Presets</Text>
@@ -800,10 +996,10 @@ export default function CreateOrgScreen() {
                 return (
                   <TouchableOpacity
                     key={idx}
-                    onPress={() => setSelectedTheme(t)}
+                    onPress={() => { setSelectedTheme(t); setThemeEdited(true); }} accessibilityLabel={`Theme ${t.name}`} accessibilityRole="button" accessibilityState={{ selected: sel }}
                     style={[
                       styles.themeCard,
-                      { borderColor: sel ? colors.primary : colors.border, borderWidth: sel ? 2.5 : 1 },
+                      { borderColor: sel ? colors.primary : colors.border, borderWidth: 2 },
                     ]}
                   >
                     <LinearGradient colors={[t.primary, t.secondary]} style={styles.themePreview} />
@@ -812,45 +1008,18 @@ export default function CreateOrgScreen() {
                 );
               })}
             </ScrollView>
-
-            <TouchableOpacity
-              style={[styles.nextBtn, { backgroundColor: colors.primary, marginTop: 20 }]}
-              onPress={() => goToStep(4)}
-            >
-              <Text style={[styles.nextBtnText, { color: colors.primaryForeground }]}>Continue to Launch & Plans</Text>
-              <Ionicons name="arrow-forward" size={18} color={colors.primaryForeground} />
-            </TouchableOpacity>
           </View>
         )}
 
         {/* STEP 4: Access Fees & Launch */}
         {step === 4 && (
           <View style={styles.stepContainer}>
-            <Text style={[styles.stepTitle, { color: colors.foreground }]}>4. Access Plan & Launch</Text>
-            {/* Monthly vs Yearly Billing Switcher */}
-            <View style={{ flexDirection: 'row', backgroundColor: colors.card, borderRadius: 12, padding: 4, marginBottom: 16, borderWidth: 1, borderColor: colors.border }}>
-              <TouchableOpacity
-                onPress={() => setPlanBillingCycle('monthly')}
-                style={{ flex: 1, paddingVertical: 10, borderRadius: 8, alignItems: 'center', backgroundColor: planBillingCycle === 'monthly' ? colors.primary : 'transparent' }}
-              >
-                <Text style={{ fontSize: 13, fontFamily: 'Inter_700Bold', color: planBillingCycle === 'monthly' ? colors.primaryForeground : colors.mutedForeground }}>
-                  Monthly Billing
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                onPress={() => setPlanBillingCycle('yearly')}
-                style={{ flex: 1, paddingVertical: 10, borderRadius: 8, alignItems: 'center', backgroundColor: planBillingCycle === 'yearly' ? colors.primary : 'transparent' }}
-              >
-                <Text style={{ fontSize: 13, fontFamily: 'Inter_700Bold', color: planBillingCycle === 'yearly' ? colors.primaryForeground : colors.mutedForeground }}>
-                  Annual (Save 20% 🎉)
-                </Text>
-              </TouchableOpacity>
-            </View>
-
+            <Text style={[styles.stepTitle, { color: colors.foreground }]}>4. Member Dues, Plan & Launch</Text>
+            <Text style={[styles.stepSub, { color: colors.mutedForeground }]}>Two separate things: what members pay your organization, and what you pay nascard for a plan.</Text>
+            <Text style={[styles.label, { color: colors.foreground, fontSize: 15 }]}>A. What members pay you</Text>
             {/* Member Dues & Pass Duration Settings */}
             <View style={[styles.addFieldCard, { backgroundColor: colors.card, borderColor: colors.border, marginBottom: 16 }]}>
-              <Text style={[styles.addFieldTitle, { color: colors.foreground }]}>💳 Member Dues & Pass Duration</Text>
+              <Text style={[styles.addFieldTitle, { color: colors.foreground }]}>Member Dues & Pass Duration</Text>
               <Text style={{ fontSize: 12, fontFamily: 'Inter_400Regular', color: colors.mutedForeground, marginBottom: 10 }}>
                 Set what members pay to join and how long their digital pass stays active. Fees are
                 charged in Ghana cedis (GH₵ / GHS) via Paystack.
@@ -863,22 +1032,26 @@ export default function CreateOrgScreen() {
                     style={[styles.input, { backgroundColor: colors.background, color: colors.foreground, borderColor: colors.border }]}
                     placeholder="0 for Free Pass"
                     placeholderTextColor={colors.mutedForeground}
-                    keyboardType="numeric"
+                    keyboardType="decimal-pad"
                     value={membershipFee}
+                    maxLength={9}
+                    accessibilityLabel="Member dues fee in Ghana cedis"
                     onChangeText={(val) => {
-                      setMembershipFee(val);
-                      if (!val || parseFloat(val) === 0) {
-                        setFeeInterval('free');
-                      }
+                      const clean = val.replace(/[^0-9.]/g, '').replace(/(\..*)\./g, '$1').replace(/^(\d+\.\d{2}).*$/, '$1');
+                      setMembershipFee(clean);
+                      if (errors.fee) setErrors((e) => ({ ...e, fee: '' }));
+                      if (parseFloat(clean) > 0 && feeInterval === 'free') setFeeInterval('monthly');
+                      if (!clean || parseFloat(clean) === 0) setFeeInterval('free');
                     }}
                   />
+                  {errors.fee ? <Text style={styles.errorText}>{errors.fee}</Text> : null}
                 </View>
 
                 {parseFloat(membershipFee) > 0 && (
                   <View style={{ marginTop: 4 }}>
                     <Text style={[styles.label, { color: colors.foreground, fontSize: 12, marginBottom: 4 }]}>Paid Pass Renewal Duration</Text>
                     <View style={{ flexDirection: 'row', backgroundColor: colors.background, borderRadius: 8, padding: 2, borderWidth: 1, borderColor: colors.border }}>
-                      {(['monthly', 'yearly', 'free'] as const).map((inter) => (
+                      {(['monthly', 'yearly', 'one_time'] as const).map((inter) => (
                         <TouchableOpacity
                           key={inter}
                           onPress={() => setFeeInterval(inter)}
@@ -898,7 +1071,30 @@ export default function CreateOrgScreen() {
                     </View>
                   </View>
                 )}
+                <Text style={[styles.settingSub, { color: colors.foreground, fontFamily: 'Inter_600SemiBold' }]}>{feeSummary}</Text>
               </View>
+            </View>
+
+            <Text style={[styles.label, { color: colors.foreground, fontSize: 15, marginTop: 6 }]}>B. What you pay nascard (plan)</Text>
+            {/* Monthly vs Yearly Billing Switcher */}
+            <View style={{ flexDirection: 'row', backgroundColor: colors.card, borderRadius: 12, padding: 4, marginBottom: 16, borderWidth: 1, borderColor: colors.border }}>
+              <TouchableOpacity
+                onPress={() => setPlanBillingCycle('monthly')}
+                style={{ flex: 1, paddingVertical: 10, borderRadius: 8, alignItems: 'center', backgroundColor: planBillingCycle === 'monthly' ? colors.primary : 'transparent' }}
+              >
+                <Text style={{ fontSize: 13, fontFamily: 'Inter_700Bold', color: planBillingCycle === 'monthly' ? colors.primaryForeground : colors.mutedForeground }}>
+                  Monthly Billing
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => setPlanBillingCycle('yearly')}
+                style={{ flex: 1, paddingVertical: 10, borderRadius: 8, alignItems: 'center', backgroundColor: planBillingCycle === 'yearly' ? colors.primary : 'transparent' }}
+              >
+                <Text style={{ fontSize: 13, fontFamily: 'Inter_700Bold', color: planBillingCycle === 'yearly' ? colors.primaryForeground : colors.mutedForeground }}>
+                  Annual (Save 20%)
+                </Text>
+              </TouchableOpacity>
             </View>
 
             <View style={styles.tierContainer}>
@@ -912,13 +1108,13 @@ export default function CreateOrgScreen() {
                   {
                     backgroundColor: colors.card,
                     borderColor: orgTier === 'starter' ? colors.primary : colors.border,
-                    borderWidth: orgTier === 'starter' ? 2 : 1,
+                    borderWidth: 2,
                   },
                 ]}
               >
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Text style={[styles.tierTitle, { color: colors.foreground }]}>Starter Plan (FREE)</Text>
-                  <Text style={{ fontSize: 12, fontFamily: 'Inter_700Bold', color: colors.verified }}>FREE</Text>
+                  <Text style={[styles.tierTitle, { color: colors.foreground }]}>Starter Plan</Text>
+                  <Text style={{ fontSize: 12, fontFamily: 'Inter_700Bold', color: colors.foreground }}>FREE</Text>
                 </View>
                 <Text style={[styles.tierSub, { color: colors.mutedForeground }]}>
                   Up to 25 active digital pass members · Basic QR check-in & self-service registration.
@@ -935,7 +1131,7 @@ export default function CreateOrgScreen() {
                   {
                     backgroundColor: colors.card,
                     borderColor: orgTier === 'pro' ? colors.primary : colors.border,
-                    borderWidth: orgTier === 'pro' ? 2 : 1,
+                    borderWidth: 2,
                   },
                 ]}
               >
@@ -943,10 +1139,10 @@ export default function CreateOrgScreen() {
                   <Text style={[styles.tierTitle, { color: colors.primary }]}>
                     Pro Studio ({planBillingCycle === 'yearly' ? 'GH₵ 1,430/yr (GH₵ 119/mo)' : 'GH₵ 149/mo'})
                   </Text>
-                  <Text style={{ fontSize: 12, fontFamily: 'Inter_700Bold', color: colors.primary }}>POPULAR 🌟</Text>
+                  <Text style={{ fontSize: 12, fontFamily: 'Inter_700Bold', color: colors.primary }}>POPULAR</Text>
                 </View>
                 <Text style={[styles.tierSub, { color: colors.mutedForeground }]}>
-                  Up to 500 members · Automated 60s QR security tokens, staff scanner PIN & member CSV export.
+                  Up to 500 members · Signed 60-second QR passes, manager dashboard, invite rotation and payment recovery.
                 </Text>
               </TouchableOpacity>
 
@@ -960,7 +1156,7 @@ export default function CreateOrgScreen() {
                   {
                     backgroundColor: colors.card,
                     borderColor: orgTier === 'enterprise' ? colors.primary : colors.border,
-                    borderWidth: orgTier === 'enterprise' ? 2 : 1,
+                    borderWidth: 2,
                   },
                 ]}
               >
@@ -968,32 +1164,46 @@ export default function CreateOrgScreen() {
                   <Text style={[styles.tierTitle, { color: colors.foreground }]}>
                     Enterprise Campus ({planBillingCycle === 'yearly' ? 'GH₵ 4,790/yr (GH₵ 399/mo)' : 'GH₵ 499/mo'})
                   </Text>
-                  <Text style={{ fontSize: 12, fontFamily: 'Inter_700Bold', color: colors.accent }}>UNLIMITED 👑</Text>
+                  <Text style={{ fontSize: 12, fontFamily: 'Inter_700Bold', color: colors.accent }}>10,000</Text>
                 </View>
                 <Text style={[styles.tierSub, { color: colors.mutedForeground }]}>
-                  Up to 10,000 members · Multi-staff scanner app, priority Paystack payouts & dedicated account manager.
+                  Up to 10,000 members · Signed QR passes and manager dashboard at campus scale. Payouts open after payment verification is complete.
                 </Text>
               </TouchableOpacity>
             </View>
 
-            <TouchableOpacity
-              style={[styles.launchBtn, { backgroundColor: colors.primary }]}
-              onPress={handleLaunchOrg}
-              accessibilityLabel="Launch organization"
-              accessibilityRole="button"
-              disabled={isSubmitting}
-            >
-              {isSubmitting ? (
-                <ActivityIndicator color={colors.primaryForeground} />
-              ) : (
-                <Text style={[styles.launchBtnText, { color: colors.primaryForeground }]}>
-                  🚀 Launch Card Studio Now
-                </Text>
-              )}
-            </TouchableOpacity>
           </View>
         )}
+        </>)}
       </ScrollView>
+
+      {user && draftLoaded ? (
+        <View style={[styles.footer, { backgroundColor: colors.background, borderTopColor: colors.border, paddingBottom: bottomPad }]}>
+          {step > 1 ? (
+            <TouchableOpacity style={[styles.footerBack, { borderColor: colors.border }]} disabled={isSubmitting}
+              accessibilityLabel="Back" accessibilityRole="button"
+              onPress={() => { setStep((step - 1) as any); scrollRef.current?.scrollTo({ y: 0, animated: false }); }}>
+              <Text style={{ color: colors.foreground, fontFamily: 'Inter_700Bold', fontSize: 15 }}>Back</Text>
+            </TouchableOpacity>
+          ) : null}
+          <TouchableOpacity style={[styles.footerNext, { backgroundColor: colors.primary, opacity: isSubmitting ? 0.7 : 1 }]}
+            disabled={isSubmitting} accessibilityRole="button"
+            accessibilityLabel={step === 4 ? (planAmount > 0 ? `Launch organization, then pay GH₵${planAmount.toLocaleString()} for the plan` : 'Launch organization free') : 'Continue'}
+            onPress={continueStep}>
+            {isSubmitting ? (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <ActivityIndicator color={colors.primaryForeground} />
+                <Text style={[styles.nextBtnText, { color: colors.primaryForeground }]}>Creating… server can take a minute. Don't close.</Text>
+              </View>
+            ) : (
+              <Text style={[styles.nextBtnText, { color: colors.primaryForeground }]}>
+                {step === 1 ? 'Continue to Fields' : step === 2 ? 'Continue to Design' : step === 3 ? 'Continue to Launch' : planAmount > 0 ? `Launch, then Pay GH₵${planAmount.toLocaleString()}` : 'Launch Organization · Free'}
+              </Text>
+            )}
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
 
       {/* Created notice: PIN/invite with copy affordances. Not dismissible
           by tapping outside — the manager must choose where to go next. */}
@@ -1005,6 +1215,7 @@ export default function CreateOrgScreen() {
       >
         <View style={styles.noticeOverlay}>
           <View style={[styles.noticeCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 12 }}>
             <Text style={[styles.noticeTitle, { color: colors.foreground }]}>
               {createdNotice?.title}
             </Text>
@@ -1034,7 +1245,7 @@ export default function CreateOrgScreen() {
                   }}
                   accessibilityLabel="Copy manager PIN"
                   accessibilityRole="button"
-                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 6 }}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 6, minHeight: 44 }}
                 >
                   <Ionicons
                     name={pinCopied ? 'checkmark' : 'copy-outline'}
@@ -1075,7 +1286,7 @@ export default function CreateOrgScreen() {
                     }}
                     accessibilityLabel="Copy invite code"
                     accessibilityRole="button"
-                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 6 }}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 6, minHeight: 44 }}
                   >
                     <Ionicons
                       name={inviteCopied ? 'checkmark' : 'copy-outline'}
@@ -1090,20 +1301,6 @@ export default function CreateOrgScreen() {
               </View>
             ) : null}
 
-            <TouchableOpacity
-              style={[styles.launchBtn, { backgroundColor: colors.primary }]}
-              accessibilityLabel={createdNotice?.primaryLabel}
-              accessibilityRole="button"
-              onPress={() => {
-                const notice = createdNotice;
-                setCreatedNotice(null);
-                notice?.onPrimary();
-              }}
-            >
-              <Text style={[styles.launchBtnText, { color: colors.primaryForeground }]}>
-                {createdNotice?.primaryLabel}
-              </Text>
-            </TouchableOpacity>
 
             {createdNotice?.secondaryLabel ? (
               <TouchableOpacity
@@ -1121,6 +1318,7 @@ export default function CreateOrgScreen() {
                 </Text>
               </TouchableOpacity>
             ) : null}
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -1138,14 +1336,14 @@ const styles = StyleSheet.create({
     paddingBottom: 10,
     borderBottomWidth: 1,
   },
-  closeBtn: { padding: 4 },
+  closeBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   headerTitle: { fontSize: 17, fontFamily: 'Inter_700Bold' },
 
   // Live Preview Section
-  previewSection: { padding: 16, borderBottomWidth: 1 },
+  previewSection: { padding: 12, borderWidth: 1, borderRadius: 18, marginBottom: 4 },
   cardPreview: {
     width: '100%',
-    height: 180,
+    minHeight: 132,
     borderRadius: 16,
     padding: 16,
     justifyContent: 'space-between',
@@ -1167,17 +1365,16 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     marginVertical: 2,
   },
-  previewLedgerLabel: { fontSize: 7, fontFamily: 'Inter_600SemiBold', color: 'rgba(255,255,255,0.5)', letterSpacing: 0.4 },
-  previewLedgerVal: { fontSize: 9.5, fontFamily: 'Inter_700Bold', color: '#FFFFFF' },
+  previewLedgerLabel: { fontSize: 9, fontFamily: 'Inter_600SemiBold', color: 'rgba(255,255,255,0.5)', letterSpacing: 0.4 },
+  previewLedgerVal: { fontSize: 11, fontFamily: 'Inter_700Bold', color: '#FFFFFF' },
   cardBotRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   previewCodeText: { fontSize: 11, fontFamily: 'Inter_600SemiBold', color: 'rgba(255,255,255,0.9)' },
-  barcodeMock: { flexDirection: 'row', gap: 3, alignItems: 'center' },
-  barcodeLine: { width: 2, height: 16, backgroundColor: '#FFFFFF' },
+  qrMock: { width: 44, height: 44, borderRadius: 8, borderWidth: 2, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.15)' },
 
   // Stepper
-  stepperContainer: { flexDirection: 'row', borderBottomWidth: 1, paddingVertical: 8, paddingHorizontal: 16 },
-  stepItem: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4 },
-  stepBadge: { width: 20, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  stepperContainer: { flexDirection: 'row', borderBottomWidth: 1, paddingVertical: 2, paddingHorizontal: 8 },
+  stepItem: { flex: 1, minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4 },
+  stepBadge: { width: 22, height: 22, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
   stepBadgeText: { fontSize: 11, fontFamily: 'Inter_700Bold' },
   stepLabel: { fontSize: 12 },
   content: { padding: 16 },
@@ -1186,12 +1383,12 @@ const styles = StyleSheet.create({
   stepContainer: { gap: 16, paddingVertical: 4 },
   stepTitle: { fontSize: 20, fontFamily: 'Inter_700Bold', letterSpacing: -0.2 },
   stepSub: { fontSize: 13, fontFamily: 'Inter_400Regular', lineHeight: 20, marginTop: -4, marginBottom: 2 },
-  catGrid: { gap: 8 },
-  catCard: { padding: 14, borderRadius: 14, borderWidth: 1 },
+  catGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  catCard: { width: '48.5%', minHeight: 56, justifyContent: 'center', padding: 12, borderRadius: 14, borderWidth: 2 },
   catLabel: { fontSize: 14, fontFamily: 'Inter_600SemiBold' },
   fieldGroup: { gap: 6 },
   label: { fontSize: 13, fontFamily: 'Inter_600SemiBold' },
-  input: { height: 48, borderRadius: 12, borderWidth: 1, paddingHorizontal: 14, fontSize: 15, fontFamily: 'Inter_400Regular' },
+  input: { minHeight: 50, borderRadius: 12, borderWidth: 1, paddingHorizontal: 14, fontSize: 15, fontFamily: 'Inter_400Regular' },
   settingRow: { flexDirection: 'row', alignItems: 'center', padding: 14, borderRadius: 14, borderWidth: 1, gap: 12 },
   settingBox: { padding: 14, borderRadius: 14, borderWidth: 1, gap: 10 },
   settingTitle: { fontSize: 14, fontFamily: 'Inter_700Bold' },
@@ -1205,26 +1402,29 @@ const styles = StyleSheet.create({
   fieldRowTitle: { fontSize: 14, fontFamily: 'Inter_700Bold' },
   fieldRowSub: { fontSize: 11, fontFamily: 'Inter_500Medium', marginTop: 2 },
   removeBtn: { padding: 6 },
+  iconBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  chip: { minHeight: 44, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  errorText: { color: '#DC2626', fontSize: 12, fontFamily: 'Inter_600SemiBold' },
   addFieldCard: { padding: 14, borderRadius: 14, borderWidth: 1, gap: 10 },
   addFieldTitle: { fontSize: 13, fontFamily: 'Inter_700Bold' },
   addFieldFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
-  reqToggle: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10, borderWidth: 1 },
+  reqToggle: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, minHeight: 44, borderRadius: 10, borderWidth: 1 },
   reqToggleText: { fontSize: 13, fontFamily: 'Inter_600SemiBold' },
-  addFieldBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10 },
+  addFieldBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 14, minHeight: 44, borderRadius: 10 },
   addFieldBtnText: { fontSize: 13, fontFamily: 'Inter_700Bold' },
   uploadLogoBtn: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14, borderRadius: 12, borderWidth: 1 },
   uploadLogoText: { fontSize: 13, fontFamily: 'Inter_600SemiBold' },
   themeRow: { gap: 12, paddingRight: 16 },
-  themeCard: { width: 100, borderRadius: 14, padding: 8, gap: 6 },
+  themeCard: { width: 104, minHeight: 88, borderRadius: 14, padding: 8, gap: 6, borderWidth: 2 },
   themePreview: { width: '100%', height: 48, borderRadius: 10 },
   themeName: { fontSize: 11, fontFamily: 'Inter_600SemiBold', textAlign: 'center' },
   tierContainer: { gap: 10 },
-  tierOption: { padding: 16, borderRadius: 14, borderWidth: 1, gap: 4 },
+  tierOption: { padding: 16, borderRadius: 14, borderWidth: 2, gap: 4 },
   tierTitle: { fontSize: 15, fontFamily: 'Inter_700Bold' },
   tierSub: { fontSize: 12, fontFamily: 'Inter_400Regular' },
-  nextBtn: { height: 50, borderRadius: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+  nextBtn: { minHeight: 52, borderRadius: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   nextBtnText: { fontSize: 15, fontFamily: 'Inter_700Bold' },
-  launchBtn: { height: 54, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginTop: 10 },
+  launchBtn: { minHeight: 54, paddingHorizontal: 16, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginTop: 10 },
   launchBtnText: { fontSize: 16, fontFamily: 'Inter_700Bold' },
   noticeOverlay: {
     flex: 1,
@@ -1233,7 +1433,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     padding: 20,
   },
-  noticeCard: { width: '100%', maxWidth: 480, borderRadius: 18, borderWidth: 1, padding: 20, gap: 12 },
+  noticeCard: { width: '100%', maxWidth: 480, maxHeight: '92%', borderRadius: 18, borderWidth: 1, padding: 20 },
   noticeTitle: { fontSize: 19, fontFamily: 'Inter_700Bold' },
   noticeMessage: { fontSize: 13, fontFamily: 'Inter_400Regular', lineHeight: 19 },
   noticeSecretBox: { borderRadius: 12, borderWidth: 1, padding: 14, gap: 6 },
@@ -1241,10 +1441,13 @@ const styles = StyleSheet.create({
   noticeSecretValue: { fontSize: 28, fontFamily: 'Inter_700Bold', letterSpacing: 4 },
   noticeSecretHint: { fontSize: 11, fontFamily: 'Inter_400Regular', lineHeight: 15 },
   noticeSecondaryBtn: {
-    height: 48,
+    minHeight: 50,
     borderRadius: 14,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
+  footer: { flexDirection: 'row', gap: 10, paddingHorizontal: 16, paddingTop: 10, borderTopWidth: 1 },
+  footerBack: { minHeight: 54, paddingHorizontal: 20, borderRadius: 14, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  footerNext: { flex: 1, minHeight: 54, paddingHorizontal: 12, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
 });

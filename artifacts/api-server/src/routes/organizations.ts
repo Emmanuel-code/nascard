@@ -96,6 +96,7 @@ export interface Organization {
   managerName: string;
   managerEmail: string;
   managerPin?: string;
+  createIdempotencyKey?: string;
   primaryColor: string;
   secondaryColor?: string;
   accentColor: string;
@@ -420,6 +421,7 @@ function mapOrgToDB(org: Organization): any {
     // columns. grantOrgTier sets current_plan_reference with a
     // missing-column fallback.
     invite_code: org.inviteCode,
+    create_idempotency_key: org.createIdempotencyKey ?? undefined,
     invite_expires_at: org.inviteExpiresAt ?? undefined,
     name_normalized: normalizeOrgName(org.name),
     created_at: org.createdAt,
@@ -2517,6 +2519,23 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       generatedPin = managerPin;
     }
 
+    // Idempotent create: a retry with the same key (timeout, app kill)
+    // returns the org already created for this manager instead of a
+    // duplicate or a name-taken dead end. Pre-migration DBs simply skip.
+    const idempotencyKey = cappedString(body["createIdempotencyKey"], 80);
+    if (idempotencyKey) {
+      const { data: prior, error: priorError } = await db
+        .from("organizations")
+        .select("*")
+        .eq("create_idempotency_key", idempotencyKey)
+        .eq("manager_user_id", creator.id)
+        .maybeSingle();
+      if (!priorError && prior) {
+        res.status(200).json({ organization: managerOrgDTO(mapOrgFromDB(prior)) });
+        return;
+      }
+    }
+
     const normName = normalizeOrgName(name);
     const { data: existingOrgs, error: existingError } = await db
       .from("organizations")
@@ -2573,6 +2592,7 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       memberLimit: TIER_MEMBER_LIMITS.starter,
       activeMemberCount: 0,
       inviteCode,
+      createIdempotencyKey: idempotencyKey || undefined,
       inviteExpiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
       createdAt: new Date().toISOString(),
       totalGrossRevenue: 0,
@@ -2582,7 +2602,11 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       payoutHistory: [],
     };
 
-    const { error } = await db.from("organizations").insert(mapOrgToDB(newOrg));
+    let { error } = await db.from("organizations").insert(mapOrgToDB(newOrg));
+    if (error && idempotencyKey && /create_idempotency_key/.test(String((error as any).message || ""))) {
+      const payload = mapOrgToDB(newOrg); delete payload.create_idempotency_key;
+      ({ error } = await db.from("organizations").insert(payload));
+    }
     if (error) throw error;
 
     // Creator response: public DTO + the manager email they just supplied.
