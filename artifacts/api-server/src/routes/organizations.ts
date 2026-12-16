@@ -4,9 +4,17 @@ import crypto from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabase";
 import {
+  canCollectOrgFees,
+  cleanMemberFormData,
+  gateCustomFields,
+  hashClaimCode,
   inviteAcceptable,
+  memberIdFromForm,
   normalizeOrgName,
+  payoutAvailableGhs,
   TIER_RANK,
+  validateConsent,
+  validateFieldTypes,
   validateMemberForm,
 } from "../lib/orgSecurity";
 
@@ -116,6 +124,10 @@ export interface Organization {
   activeMemberCount: number;
   inviteCode: string;
   inviteExpiresAt?: string | null;
+  verificationStatus?: string;
+  joinApprovalRequired?: boolean;
+  payoutDestinationBoundAt?: string | null;
+  payoutCoolingUntil?: string | null;
   createdAt: string;
   totalGrossRevenue?: number;
   platformFeeCollected?: number;
@@ -138,12 +150,16 @@ export interface OrgMember {
   customFieldsData: Record<string, string>;
   photoUri?: string | null;
   cardId: string;
-  status: "active" | "expired" | "revoked";
+  status: "active" | "expired" | "revoked" | "pending" | "rejected" | "suspended";
   verificationToken: string;
   joinedAt: string;
   expiresAt?: string;
   paystackReference?: string;
   paymentStatus?: "paid" | "free" | "pending";
+  consentAt?: string | null;
+  isMinor?: boolean;
+  guardianName?: string | null;
+  guardianContact?: string | null;
 }
 
 // ─── Server price catalog (pesewas; 100 pesewas = GH₵1) ──────────────────────
@@ -264,7 +280,7 @@ function sanitizePhotoUri(value: unknown): string | null {
   }
   // Local file URIs / https URLs, length-capped.
   if (value.length > 2_048) return null;
-  if (/^(https:\/\/|file:\/\/|content:\/\/|ph:\/\/|assets-library:\/\/)/.test(value)) {
+  if (/^https:\/\//.test(value)) {
     return value;
   }
   return null;
@@ -285,7 +301,7 @@ function photoInputError(value: unknown): string | null {
   if (value === undefined || value === null || value === "") return null;
   return sanitizePhotoUri(value)
     ? null
-    : "Photo must be an https/device image URI or a jpeg/png base64 data URI (max 450000 characters).";
+    : "Photo must be an https image URI or a jpeg/png base64 data URI (max 450000 characters). Device-local file URIs are not accepted.";
 }
 
 /** Honest currency gate: nascard org payments are GHS-only today. */
@@ -377,6 +393,10 @@ function mapOrgFromDB(row: any): Organization {
     currentPlanReference: row.current_plan_reference ?? null,
     inviteCode: row.invite_code,
     inviteExpiresAt: row.invite_expires_at ?? null,
+    verificationStatus: row.verification_status ?? "unverified",
+    joinApprovalRequired: row.join_approval_required === true,
+    payoutDestinationBoundAt: row.payout_destination_bound_at ?? null,
+    payoutCoolingUntil: row.payout_cooling_until ?? null,
     createdAt: row.created_at,
     totalGrossRevenue: finiteNumber(row.total_gross_revenue),
     platformFeeCollected: finiteNumber(row.platform_fee_collected),
@@ -421,6 +441,8 @@ function mapOrgToDB(org: Organization): any {
     // columns. grantOrgTier sets current_plan_reference with a
     // missing-column fallback.
     invite_code: org.inviteCode,
+    verification_status: org.verificationStatus ?? undefined,
+    join_approval_required: org.joinApprovalRequired ?? undefined,
     create_idempotency_key: org.createIdempotencyKey ?? undefined,
     invite_expires_at: org.inviteExpiresAt ?? undefined,
     name_normalized: normalizeOrgName(org.name),
@@ -451,6 +473,10 @@ function mapMemberFromDB(row: any): OrgMember {
     expiresAt: row.expires_at ?? undefined,
     paystackReference: row.paystack_reference ?? undefined,
     paymentStatus: row.payment_status ?? undefined,
+    consentAt: row.consent_at ?? null,
+    isMinor: row.is_minor === true,
+    guardianName: row.guardian_name ?? null,
+    guardianContact: row.guardian_contact ?? null,
   };
 }
 
@@ -469,6 +495,10 @@ function mapMemberToDB(member: OrgMember): any {
     expires_at: member.expiresAt,
     paystack_reference: member.paystackReference,
     payment_status: member.paymentStatus,
+    consent_at: member.consentAt ?? undefined,
+    is_minor: member.isMinor ?? undefined,
+    guardian_name: member.guardianName ?? undefined,
+    guardian_contact: member.guardianContact ?? undefined,
   };
 }
 
@@ -530,6 +560,9 @@ function publicOrgDTO(org: Organization) {
     currency: org.currency ?? "GHS",
     // Expiry only — the invite code itself stays manager/invitee-only.
     inviteExpiresAt: org.inviteExpiresAt ?? null,
+    verificationStatus: org.verificationStatus ?? "unverified",
+    verified: (org.verificationStatus ?? "unverified") === "verified",
+    joinApprovalRequired: org.joinApprovalRequired === true,
     createdAt: org.createdAt,
   };
 }
@@ -548,6 +581,8 @@ function managerOrgDTO(org: Organization) {
     managerEmail: org.managerEmail,
     ownershipClaimed: Boolean(org.managerUserId),
     withdrawalsEnabled: withdrawalsEnabled(),
+    payoutAvailable: payoutAvailableGhs(org.netBalance ?? 0, Number(process.env.PAYOUT_RESERVE_PCT ?? 10)),
+    payoutReservePct: Number(process.env.PAYOUT_RESERVE_PCT ?? 10),
     // Dashboard aliases (same numbers, explicit names): balance is the
     // net balance, member counts are ACTIVE members only.
     balance: org.netBalance ?? 0,
@@ -574,7 +609,7 @@ function managerOrgDTO(org: Organization) {
 
 /** Roster view for the PIN-verified manager: no tokens, no payment refs. */
 function rosterMemberDTO(member: OrgMember) {
-  const { verificationToken: _token, paystackReference: _ref, ...rest } = member;
+  const { verificationToken: _token, paystackReference: _ref, guardianContact: _g, ...rest } = member;
   return rest;
 }
 
@@ -583,7 +618,7 @@ function rosterMemberDTO(member: OrgMember) {
  * token, no payment ref, no member email — but photo + custom fields
  * ARE included so the gate can visually match the person to the pass.
  */
-function verifyMemberDTO(member: OrgMember) {
+function verifyMemberDTO(member: OrgMember, org?: Organization) {
   return {
     id: member.id,
     orgId: member.orgId,
@@ -593,7 +628,7 @@ function verifyMemberDTO(member: OrgMember) {
     joinedAt: member.joinedAt,
     expiresAt: member.expiresAt,
     photoUri: member.photoUri ?? null,
-    customFieldsData: member.customFieldsData,
+    customFieldsData: org ? gateCustomFields(org, member.customFieldsData) : {},
   };
 }
 
@@ -663,25 +698,81 @@ function calcExpiresAt(
 }
 
 async function autoExpireMembers(orgId: string): Promise<void> {
-  const { data: members, error } = await db
-    .from("org_members")
-    .select("id, status, expires_at")
-    .eq("org_id", orgId)
-    .eq("status", "active");
-  if (error || !members) return;
+  const { data, error } = await db.from("org_members")
+    .update({ status: "expired" })
+    .eq("org_id", orgId).eq("status", "active")
+    .lt("expires_at", new Date().toISOString()).select("id");
+  if (!error && data && data.length > 0) await recountActiveMembers(orgId).catch(() => {});
+}
 
-  const now = Date.now();
-  let expiredCount = 0;
-  for (const row of members) {
-    if (row.expires_at && new Date(row.expires_at).getTime() < now) {
-      const { error: updateError } = await db
-        .from("org_members")
-        .update({ status: "expired" })
-        .eq("id", row.id);
-      if (!updateError) expiredCount++;
-    }
-  }
-  if (expiredCount > 0) await recountActiveMembers(orgId);
+// ─── Production helpers: audit/scan logs, staff roles, consent ─────────────
+async function auditLog(orgId: string, actorType: string, actorId: string, action: string, targetType = "", targetId = "", metadata: Record<string, unknown> = {}): Promise<void> {
+  try { await db.from("org_audit_log").insert({ org_id: orgId, actor_type: actorType, actor_id: actorId, action, target_type: targetType, target_id: targetId, metadata }); } catch { /* pre-migration: never break the action */ }
+}
+async function scanLog(orgId: string, memberId: string | null, result: string, reason: string, actorType: string): Promise<void> {
+  try { await db.from("org_scan_log").insert({ org_id: orgId, member_id: memberId, result, reason, actor_type: actorType }); } catch { /* pre-migration */ }
+}
+function actorOf(res: Response): { type: string; id: string } {
+  return { type: String(res.locals["managerAuthMethod"] ?? "manager"), id: String(res.locals["managerUserId"] ?? res.locals["staffId"] ?? "manager") };
+}
+async function isPlatformAdmin(req: Request): Promise<boolean> {
+  const allowed = (process.env.PLATFORM_ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+  if (!allowed.length) return false;
+  const user = await authenticateSupabaseJwt(req);
+  return Boolean(user?.emailConfirmed && user.email && allowed.includes(user.email.toLowerCase()));
+}
+/** Staff-code auth (scanner/admin/viewer). Codes are shown once, stored hashed. */
+async function staffAuth(req: Request, orgId: string, roles: string[]): Promise<{ id: string; role: string } | null> {
+  const code = typeof req.headers["x-staff-code"] === "string" ? req.headers["x-staff-code"].trim() : "";
+  if (!code) return null;
+  const { data, error } = await db.from("org_staff").select("*").eq("org_id", orgId).eq("code_hash", hashClaimCode(code)).maybeSingle();
+  if (error || !data || data.revoked_at) return null;
+  if (data.code_expires_at && new Date(data.code_expires_at).getTime() <= Date.now()) return null;
+  if (!roles.includes(String(data.role))) return null;
+  return { id: String(data.id), role: String(data.role) };
+}
+function consentFields(body: Record<string, unknown>) {
+  return {
+    consentAt: new Date().toISOString(),
+    isMinor: body["isMinor"] === true,
+    guardianName: body["isMinor"] === true ? cappedString(body["guardianName"], 120) : null,
+    guardianContact: body["isMinor"] === true ? cappedString(body["guardianContact"], 120) : null,
+  };
+}
+function approvalStatus(org: Organization): "active" | "pending" {
+  return org.joinApprovalRequired ? "pending" : "active";
+}
+/** Indexed same-email lookup (no full-roster load). */
+async function membersByEmail(orgId: string, email: string): Promise<OrgMember[]> {
+  const escaped = email.replace(/[%_\\]/g, "\\$&");
+  const { data, error } = await db.from("org_members").select("*").eq("org_id", orgId).ilike("member_email", escaped).limit(10);
+  if (error) throw new Error("membership check unavailable");
+  return (data ?? []).map(mapMemberFromDB).filter((m) => normalizeEmail(m.memberEmail) === email);
+}
+/** Duplicate member-ID (student index etc.) across live members. */
+async function duplicateMemberId(org: Organization, data: Record<string, string>, excludeId?: string): Promise<boolean> {
+  const mid = memberIdFromForm(org, data); if (!mid) return false;
+  const { data: rows, error } = await db.from("org_members").select("id, custom_fields_data, status")
+    .eq("org_id", org.id).in("status", ["active", "pending", "suspended"]).limit(1000);
+  if (error) return false;
+  return (rows ?? []).some((r: any) => r.id !== excludeId && memberIdFromForm(org, sanitizeCustomFieldsData(r.custom_fields_data)) === mid);
+}
+function pendingMemberResponse(res: Response, org: Organization, member: OrgMember) {
+  res.status(202).json({
+    status: "pending", pendingApproval: true,
+    message: "Your application was received. The organization must approve it before your pass becomes active. You will not be charged again.",
+    member: { id: member.id, memberName: member.memberName, status: member.status },
+    organization: publicOrgDTO(org),
+  });
+}
+
+function requireManagerOrStaff(roles: string[]) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const orgId = cappedString(req.params["id"], 128);
+    const staff = orgId ? await staffAuth(req, orgId, roles) : null;
+    if (staff) { res.locals["staffId"] = staff.id; res.locals["managerAuthMethod"] = `staff:${staff.role}`; next(); return; }
+    return requireManagerPin(req, res, next);
+  };
 }
 
 function issueCard(org: Organization, member: OrgMember) {
@@ -690,10 +781,7 @@ function issueCard(org: Organization, member: OrgMember) {
     cardType: "membership",
     title: `${org.name} Pass`,
     nameOnCard: member.memberName,
-    idNumber:
-      member.customFieldsData["member_id"] ||
-      member.customFieldsData["Student ID"] ||
-      member.id.slice(-6).toUpperCase(),
+    idNumber: memberIdFromForm(org, member.customFieldsData) || member.id.slice(-6).toUpperCase(),
     expiryDate:
       member.expiresAt ||
       new Date(Date.now() + 10 * 365 * 24 * 60 * 60 * 1000).toISOString(),
@@ -1728,7 +1816,7 @@ async function processSuccessfulMemberPayment(
   amountPesewas: number,
   paystackFeePesewas: number | null = null,
 ): Promise<
-  | { ok: true; member: OrgMember; issuedCard: any; alreadyIssued: boolean }
+  | { ok: true; member: OrgMember; issuedCard: any; alreadyIssued: boolean; pending?: boolean }
   | { ok: false; status: number; error: string }
 > {
   const { data: existingRow } = await db
@@ -1750,6 +1838,12 @@ async function processSuccessfulMemberPayment(
         status: 409,
         error: "This pass was revoked (for example after a refund), so it cannot be re-issued from this payment. Contact the organization — do not pay again until this is resolved.",
       };
+    }
+    if (existing.status === "pending") {
+      return { ok: true, member: existing, issuedCard: null, alreadyIssued: true, pending: true };
+    }
+    if (existing.status === "rejected" || existing.status === "suspended") {
+      return { ok: false, status: 409, error: "This membership was not approved or is suspended. Contact the organization about this payment." };
     }
     if (existing.status === "expired") {
       return {
@@ -1795,18 +1889,10 @@ async function processSuccessfulMemberPayment(
   // One active pass per email per org (unique by email only — the same
   // name with a different email is a different person). Revoked stays
   // blocked; expired renews in place below.
-  const { data: identityRows, error: identityError } = await db
-    .from("org_members")
-    .select("*")
-    .eq("org_id", org.id)
-    .in("status", ["active", "revoked", "expired"]);
-  if (identityError) {
-    return { ok: false, status: 503, error: "Membership check unavailable. Please verify again shortly — do not pay again." };
-  }
-  const sameEmail = (identityRows ?? [])
-    .map(mapMemberFromDB)
-    .filter((m) => normalizeEmail(m.memberEmail) === memberEmail);
-  if (sameEmail.some((m) => m.status === "active")) {
+  let sameEmail: OrgMember[];
+  try { sameEmail = await membersByEmail(org.id, memberEmail); }
+  catch { return { ok: false, status: 503, error: "Membership check unavailable. Please verify again shortly — do not pay again." }; }
+  if (sameEmail.some((m) => m.status === "active" || m.status === "pending")) {
     return { ok: false, status: 409, error: "This email already has an active pass for this organization, so no second pass was issued. Contact the organization about this payment." };
   }
   if (sameEmail.some((m) => m.status === "revoked")) {
@@ -1886,12 +1972,12 @@ async function processSuccessfulMemberPayment(
   if (!photoUri && typeof claimInfo.metadata["photo_uri"] === "string") {
     photoUri = sanitizePhotoUri(claimInfo.metadata["photo_uri"]);
   }
-  if (
-    Object.keys(customFieldsData).length === 0 &&
-    isRecord(claimInfo.metadata["custom_fields_data"])
-  ) {
-    customFieldsData = sanitizeCustomFieldsData(claimInfo.metadata["custom_fields_data"]);
+  if (isRecord(claimInfo.metadata["custom_fields_data"])) {
+    customFieldsData = cleanMemberFormData(org, sanitizeCustomFieldsData(claimInfo.metadata["custom_fields_data"]));
+  } else {
+    customFieldsData = cleanMemberFormData(org, customFieldsData);
   }
+  const consent = isRecord(claimInfo.metadata["consent"]) ? (claimInfo.metadata["consent"] as any) : {};
 
   const member: OrgMember = renewalRow
     ? {
@@ -1902,13 +1988,14 @@ async function processSuccessfulMemberPayment(
             ? customFieldsData
             : renewalRow.customFieldsData,
         photoUri: photoUri ?? renewalRow.photoUri ?? null,
-        status: "active",
-        // Fresh token on renewal: the expired pass's token dies here.
+        status: approvalStatus(org),
         verificationToken: generateVerificationToken(),
         joinedAt: new Date().toISOString(),
-        expiresAt: calcExpiresAt(org.membershipFeeInterval),
+        expiresAt: approvalStatus(org) === "active" ? calcExpiresAt(org.membershipFeeInterval) : undefined,
         paystackReference: reference,
         paymentStatus: "paid",
+        consentAt: consent.consentAt ?? new Date().toISOString(), isMinor: consent.isMinor === true,
+        guardianName: consent.guardianName ?? null, guardianContact: consent.guardianContact ?? null,
       }
     : {
         id: randomId("mem"),
@@ -1918,12 +2005,14 @@ async function processSuccessfulMemberPayment(
         customFieldsData,
         photoUri,
         cardId: randomId("card_org"),
-        status: "active",
+        status: approvalStatus(org),
         verificationToken: generateVerificationToken(),
         joinedAt: new Date().toISOString(),
-        expiresAt: calcExpiresAt(org.membershipFeeInterval),
+        expiresAt: approvalStatus(org) === "active" ? calcExpiresAt(org.membershipFeeInterval) : undefined,
         paystackReference: reference,
         paymentStatus: "paid",
+        consentAt: consent.consentAt ?? new Date().toISOString(), isMinor: consent.isMinor === true,
+        guardianName: consent.guardianName ?? null, guardianContact: consent.guardianContact ?? null,
       };
 
   if (renewalRow) {
@@ -1970,12 +2059,13 @@ async function processSuccessfulMemberPayment(
     };
   }
   await recountActiveMembers(org.id).catch(() => {});
-
+  await auditLog(org.id, "system", "payment", member.status === "pending" ? "member.pending" : "member.granted", "member", member.id);
   return {
     ok: true,
     member,
-    issuedCard: { id: member.cardId, ...issueCard(org, member) },
+    issuedCard: member.status === "pending" ? null : { id: member.cardId, ...issueCard(org, member) },
     alreadyIssued: false,
+    pending: member.status === "pending",
   };
 }
 
@@ -2395,17 +2485,17 @@ router.use((_req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-const createOrgRateLimit = createRateLimiter({ windowMs: 60 * 60_000, max: 20 });
+const createOrgRateLimit = createRateLimiter({ windowMs: 60 * 60_000, max: 5 });
 const checkoutRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 30 });
 const paymentVerifyRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 180 });
-const joinRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 60 });
-const tokenVerifyRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 300 });
+const joinRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 600 });
+const tokenVerifyRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 3000 });
 const managerRateLimit = createRateLimiter({
   windowMs: 15 * 60_000,
   max: 60,
   message: "Too many manager requests. Please wait and try again.",
 });
-const qrTokenRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 240 });
+const qrTokenRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 1200 });
 const recoverPassRateLimit = createRateLimiter({
   windowMs: 15 * 60_000,
   max: 30,
@@ -2536,6 +2626,8 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       }
     }
 
+    const { count: ownedCount } = await db.from("organizations").select("id", { count: "exact", head: true }).eq("manager_user_id", creator.id);
+    if ((ownedCount ?? 0) >= 10) { res.status(409).json({ error: "This account already manages 10 organizations. Contact support to create more.", code: "ORG_LIMIT" }); return; }
     const normName = normalizeOrgName(name);
     const { data: existingOrgs, error: existingError } = await db
       .from("organizations")
@@ -2592,6 +2684,8 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       memberLimit: TIER_MEMBER_LIMITS.starter,
       activeMemberCount: 0,
       inviteCode,
+      verificationStatus: "unverified",
+      joinApprovalRequired: typeof body["joinApprovalRequired"] === "boolean" ? body["joinApprovalRequired"] : ["school", "corporate"].includes(category),
       createIdempotencyKey: idempotencyKey || undefined,
       inviteExpiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
       createdAt: new Date().toISOString(),
@@ -2692,7 +2786,7 @@ router.get("/join/:id", async (req: Request, res: Response) => {
   const org = query ? await fetchOrgByIdOrInvite(query) : null;
 
   const orgName = escapeHtml(org ? org.name : "Organization Digital Pass");
-  const orgCategory = escapeHtml(org ? org.category.toUpperCase() : "OFFICIAL PASS");
+  const orgCategory = escapeHtml(org ? org.category.toUpperCase() : "MEMBERSHIP PASS");
   const primaryColor =
     org && isHexColor(org.primaryColor) ? org.primaryColor : "#3B82F6";
   const inviteCode = escapeHtml(
@@ -2724,7 +2818,7 @@ router.get("/join/:id", async (req: Request, res: Response) => {
   <div class="card">
     <div class="badge">${orgCategory}</div>
     <h1>Claim your ${orgName} Pass</h1>
-    <p>You have been invited to claim your official digital membership ID pass inside your nascard Wallet.</p>
+    <p>You have been invited to claim your digital membership pass inside your nascard Wallet.${org && org.verificationStatus !== "verified" ? " This organization has not yet been verified by nascard — confirm the invite came from the real organization before paying any fee." : " This organization is verified by nascard."}</p>
     <div class="code-box">Invite Code: ${inviteCode}</div>
     <a href="nascard://org/join/${safeQueryUrl}" class="btn">Open in nascard App</a>
     <a href="https://play.google.com/store/apps/details?id=com.nascard.app" class="btn btn-sec">Download on Google Play Store</a>
@@ -3143,6 +3237,12 @@ router.post(
         return;
       }
       const body = isRecord(req.body) ? req.body : {};
+      if (org.verificationStatus === "suspended") { res.status(403).json({ error: "This organization is suspended and cannot accept members.", code: "ORG_SUSPENDED" }); return; }
+      if (!canCollectOrgFees(org.verificationStatus, process.env.ALLOW_UNVERIFIED_ORG_FEES === "true")) {
+        res.status(403).json({ error: "This organization is not yet verified by nascard, so it cannot collect membership fees yet. No payment was started.", code: "ORG_UNVERIFIED" }); return;
+      }
+      const consentError = validateConsent(body, org.category);
+      if (consentError) { res.status(400).json({ error: consentError, code: "CONSENT_REQUIRED" }); return; }
       if (nonGhsCurrency(body["currency"]) || nonGhsCurrency(org.currency)) {
         res.status(400).json({ error: NON_GHS_ERROR, code: "CURRENCY_NOT_SUPPORTED" });
         return;
@@ -3165,32 +3265,18 @@ router.post(
         res.status(400).json({ error: "A valid member email is required for payment." });
         return;
       }
-      const formError = validateMemberForm(
-        org,
-        sanitizeCustomFieldsData(body["customFieldsData"]),
-        sanitizePhotoUri(body["photoUri"]),
-      );
-      if (formError) {
-        res.status(400).json({ error: formError });
-        return;
-      }
+      const cleanFields = cleanMemberFormData(org, sanitizeCustomFieldsData(body["customFieldsData"]));
+      const formError = validateMemberForm(org, cleanFields, sanitizePhotoUri(body["photoUri"])) || validateFieldTypes(org, cleanFields);
+      if (formError) { res.status(400).json({ error: formError }); return; }
+      if (await duplicateMemberId(org, cleanFields)) { res.status(409).json({ error: "That ID number is already registered in this organization.", code: "DUPLICATE_MEMBER_ID" }); return; }
       await autoExpireMembers(org.id);
       // Duplicate = same EMAIL only. Same name + different email is a
       // different person and is allowed. Active = 409 (no token ever
       // returned here); revoked = blocked; expired = renewal checkout.
-      const { data: dupRows, error: dupError } = await db
-        .from("org_members")
-        .select("id, status, member_email")
-        .eq("org_id", org.id)
-        .in("status", ["active", "revoked", "expired"]);
-      if (dupError) {
-        res.status(503).json({ error: "Membership check unavailable. Please try again shortly." });
-        return;
-      }
-      const sameEmail = (dupRows ?? []).filter(
-        (r: any) => normalizeEmail(r.member_email) === email,
-      );
-      if (sameEmail.some((r: any) => r.status === "active")) {
+      let sameEmail: OrgMember[];
+      try { sameEmail = await membersByEmail(org.id, email); }
+      catch { res.status(503).json({ error: "Membership check unavailable. Please try again shortly." }); return; }
+      if (sameEmail.some((r) => r.status === "active" || r.status === "pending")) {
         res.status(409).json({
           error: "This email already has an active pass for this organization. Contact the organization — do not pay again.",
           code: "DUPLICATE_MEMBER",
@@ -3204,7 +3290,7 @@ router.post(
         });
         return;
       }
-      const renewalRow = sameEmail.find((r: any) => r.status === "expired") ?? null;
+      const renewalRow = sameEmail.find((r) => r.status === "expired") ?? null;
       let activeCount: number;
       try { activeCount = await countActiveMembers(org.id); }
       catch { res.status(503).json({ error: "Membership check unavailable. Please try again shortly." }); return; }
@@ -3253,8 +3339,9 @@ router.post(
         metadata: {
           fee_interval: org.membershipFeeInterval,
           member_name: memberName,
-          custom_fields_data: sanitizeCustomFieldsData(body["customFieldsData"]),
+          custom_fields_data: cleanFields,
           photo_uri: sanitizePhotoUri(body["photoUri"]),
+          consent: consentFields(body),
           ...(renewalRow ? { renewal_of_member_id: renewalRow.id } : {}),
         },
       });
@@ -3276,8 +3363,6 @@ router.post(
           member_email: email,
           fee_interval: org.membershipFeeInterval,
           amount_pesewas: amountPesewas,
-          custom_fields_data: sanitizeCustomFieldsData(body["customFieldsData"]),
-          photo_uri: photoUriForPaystackMetadata(sanitizePhotoUri(body["photoUri"])),
           ...(renewalRow ? { renewal_of_member_id: renewalRow.id } : {}),
         },
       });
@@ -3721,6 +3806,7 @@ router.post(
       }
 
       const freshOrg = (await fetchOrgById(org.id)) ?? org;
+      if (result.pending) { pendingMemberResponse(res, freshOrg, result.member); return; }
       res.status(result.alreadyIssued ? 200 : 201).json({
         member: result.member,
         issuedCard: result.issuedCard,
@@ -3822,6 +3908,8 @@ router.post(
           });
           return;
         }
+        if (member.status === "pending") { pendingMemberResponse(res, org, member); return; }
+        if (member.status === "rejected" || member.status === "suspended") { res.status(403).json({ error: "This membership was not approved or is suspended. Contact the organization.", status: member.status }); return; }
         // Active pass: reuse the grant path to complete any missing
         // org credit, then return the same payload as verify.
         const amountPesewas =
@@ -3929,6 +4017,9 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
       });
       return;
     }
+    if (org.verificationStatus === "suspended") { res.status(403).json({ error: "This organization is suspended and cannot accept members.", code: "ORG_SUSPENDED" }); return; }
+    const consentError = validateConsent(body, org.category);
+    if (consentError) { res.status(400).json({ error: consentError, code: "CONSENT_REQUIRED" }); return; }
     const memberName = cappedString(body["memberName"], 120);
     const memberEmail = normalizeEmail(body["memberEmail"]);
     if (!memberName) {
@@ -3944,32 +4035,24 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
       res.status(400).json({ error: photoError });
       return;
     }
-    const customFieldsData = sanitizeCustomFieldsData(body["customFieldsData"]);
+    const customFieldsData = cleanMemberFormData(org, sanitizeCustomFieldsData(body["customFieldsData"]));
     const photoUri = sanitizePhotoUri(body["photoUri"]);
-    const formError = validateMemberForm(org, customFieldsData, photoUri);
+    const formError = validateMemberForm(org, customFieldsData, photoUri) || validateFieldTypes(org, customFieldsData);
     if (formError) {
       res.status(400).json({ error: formError });
       return;
     }
 
+    if (await duplicateMemberId(org, customFieldsData)) { res.status(409).json({ error: "That ID number is already registered in this organization.", code: "DUPLICATE_MEMBER_ID" }); return; }
     await autoExpireMembers(orgId);
-    const { data: existingRows, error: existingError } = await db
-      .from("org_members")
-      .select("*")
-      .eq("org_id", orgId)
-      .in("status", ["active", "revoked", "expired"]);
-    if (existingError) {
-      res.status(503).json({ error: "Membership check unavailable. Please try again shortly." });
-      return;
-    }
-    const existingMembers = (existingRows ?? []).map(mapMemberFromDB);
+    let existingMembers: OrgMember[];
+    try { existingMembers = await membersByEmail(orgId, memberEmail); }
+    catch { res.status(503).json({ error: "Membership check unavailable. Please try again shortly." }); return; }
     // Duplicate = same EMAIL only (same name, different email is a
     // different person). Never return the existing pass/token —
     // knowing an email is not proof of ownership (email-steal closed).
-    const sameEmail = existingMembers.filter(
-      (m) => normalizeEmail(m.memberEmail) === memberEmail,
-    );
-    if (sameEmail.some((m) => m.status === "active")) {
+    const sameEmail = existingMembers;
+    if (sameEmail.some((m) => m.status === "active" || m.status === "pending")) {
       res.status(409).json({
         error:
           "This email already has an active pass for this organization. Contact the organization if this is you.",
@@ -3987,7 +4070,7 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
     }
     const renewalRow = sameEmail.find((m) => m.status === "expired") ?? null;
 
-    const activeCount = existingMembers.filter((m) => m.status === "active").length;
+    let activeCount: number; try { activeCount = await countActiveMembers(orgId); } catch { res.status(503).json({ error: "Membership check unavailable." }); return; }
     if (activeCount >= effectiveMemberLimit(org)) {
       res.status(409).json({
         error: "This organization has reached its member limit.",
@@ -4006,10 +4089,10 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
             ? customFieldsData
             : renewalRow.customFieldsData,
         photoUri: photoUri ?? renewalRow.photoUri ?? null,
-        status: "active",
+        status: approvalStatus(org), ...consentFields(body),
         verificationToken: generateVerificationToken(),
         joinedAt: new Date().toISOString(),
-        expiresAt: calcExpiresAt(org.membershipFeeInterval),
+        expiresAt: approvalStatus(org) === "active" ? calcExpiresAt(org.membershipFeeInterval) : undefined,
         paymentStatus: "free",
       };
       const { data: updated, error: renewError } = await db
@@ -4023,7 +4106,9 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
         return;
       }
       await recountActiveMembers(org.id).catch(() => {});
+      await auditLog(org.id, "member", memberEmail, renewed.status === "pending" ? "member.pending" : "member.joined", "member", renewed.id);
       const freshOrg = (await fetchOrgById(org.id)) ?? org;
+      if (renewed.status === "pending") { pendingMemberResponse(res, freshOrg, renewed); return; }
       res.status(201).json({
         member: renewed,
         issuedCard: { id: renewed.cardId, ...issueCard(org, renewed) },
@@ -4040,10 +4125,10 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
       customFieldsData,
       photoUri,
       cardId: randomId("card_org"),
-      status: "active",
+      status: approvalStatus(org), ...consentFields(body),
       verificationToken: generateVerificationToken(),
       joinedAt: new Date().toISOString(),
-      expiresAt: calcExpiresAt(org.membershipFeeInterval),
+      expiresAt: approvalStatus(org) === "active" ? calcExpiresAt(org.membershipFeeInterval) : undefined,
       paymentStatus: "free",
     };
 
@@ -4056,8 +4141,9 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
       throw insertError;
     }
     await recountActiveMembers(org.id).catch(() => {});
-
+    await auditLog(org.id, "member", memberEmail, member.status === "pending" ? "member.pending" : "member.joined", "member", member.id);
     const freshOrg = (await fetchOrgById(org.id)) ?? org;
+    if (member.status === "pending") { pendingMemberResponse(res, freshOrg, member); return; }
     res.status(201).json({
       member,
       issuedCard: { id: member.cardId, ...issueCard(org, member) },
@@ -4076,31 +4162,27 @@ router.get(
   async (req: Request, res: Response) => {
     const org = mapOrgFromDB(res.locals["organizationRow"]);
     await autoExpireMembers(org.id);
-
-    const { data: membersData, error } = await db
-      .from("org_members")
-      .select("*")
-      .eq("org_id", org.id);
-    if (error) {
-      res.status(500).json({ error: "Failed to fetch members" });
-      return;
-    }
+    const limit = Math.min(500, Math.max(1, Number(req.query["limit"]) || 100));
+    const offset = Math.max(0, Number(req.query["offset"]) || 0);
+    const status = cappedString(req.query["status"], 20);
+    const search = cappedString(req.query["search"], 80).replace(/[%_,()]/g, " ");
+    let q = db.from("org_members").select("*", { count: "exact" }).eq("org_id", org.id)
+      .order("joined_at", { ascending: false }).range(offset, offset + limit - 1);
+    if (["active","pending","expired","revoked","rejected","suspended"].includes(status)) q = q.eq("status", status);
+    if (search) q = q.or(`member_name.ilike.%${search}%,member_email.ilike.%${search}%`);
+    const { data: membersData, error, count } = await q;
+    if (error) { res.status(500).json({ error: "Failed to fetch members" }); return; }
     const members = (membersData ?? []).map(mapMemberFromDB);
+    const includePhoto = req.query["includePhoto"] === "true";
     const freshOrg = (await fetchOrgById(org.id)) ?? org;
-    // Dashboard counts are ACTIVE members only, counted live.
-    freshOrg.activeMemberCount = members.filter((m) => m.status === "active").length;
-
+    freshOrg.activeMemberCount = await countActiveMembers(org.id).catch(() => org.activeMemberCount);
+    const stat = async (st: string) => { const { count: c } = await db.from("org_members").select("id", { count: "exact", head: true }).eq("org_id", org.id).eq("status", st); return c ?? 0; };
+    const [active, pending, expired, revoked] = await Promise.all([stat("active"), stat("pending"), stat("expired"), stat("revoked")]);
     res.json({
       organization: managerOrgDTO(freshOrg),
-      // Roster never includes verification tokens or payment references,
-      // even for the manager: a leaked roster must not mint valid passes.
-      members: members.map(rosterMemberDTO),
-      stats: {
-        total: members.length,
-        active: members.filter((m) => m.status === "active").length,
-        expired: members.filter((m) => m.status === "expired").length,
-        revoked: members.filter((m) => m.status === "revoked").length,
-      },
+      members: members.map((m) => { const d: any = rosterMemberDTO(m); if (!includePhoto) delete d.photoUri; return d; }),
+      pagination: { limit, offset, total: count ?? members.length, hasMore: offset + members.length < (count ?? 0) },
+      stats: { total: (count ?? members.length), active, pending, expired, revoked },
     });
   },
 );
@@ -4112,7 +4194,6 @@ router.get(
 router.post(
   "/organizations/:id/members/bulk",
   managerRateLimit,
-  requireDangerousRoutesEnabled,
   requireManagerPin,
   async (req: Request, res: Response) => {
     try {
@@ -4146,13 +4227,15 @@ router.post(
         return;
       }
 
+      const incomingEmails = incoming.map((r: any) => isRecord(r) ? normalizeEmail(r["memberEmail"]) : "").filter(Boolean);
       const { data: existingRows, error: existingError } = await db
         .from("org_members").select("member_email, member_name, status")
-        .eq("org_id", org.id).in("status", ["active", "revoked"]);
+        .eq("org_id", org.id).in("member_email", incomingEmails.length ? incomingEmails : ["__none__"]);
       if (existingError) { res.status(503).json({ error: "Membership check unavailable." }); return; }
       // Duplicate = same email only; same name + different email is fine.
       const seenEmails = new Set((existingRows ?? []).map((r: any) => normalizeEmail(r.member_email)).filter(Boolean));
       const records: OrgMember[] = [];
+      const claims: Array<{ memberId: string; email: string; claimCode: string }> = [];
       for (const raw of incoming) {
         if (!isRecord(raw)) {
           res.status(400).json({ error: "Each imported member must be an object." });
@@ -4178,10 +4261,10 @@ router.post(
           orgId: org.id,
           memberName,
           memberEmail: memberEmail || undefined,
-          customFieldsData: sanitizeCustomFieldsData(raw["customFieldsData"]),
+          customFieldsData: cleanMemberFormData(org, sanitizeCustomFieldsData(raw["customFieldsData"])),
           photoUri: sanitizePhotoUri(raw["photoUri"]),
           cardId: randomId("card_org"),
-          status: "active",
+          status: "pending",
           verificationToken: generateVerificationToken(),
           joinedAt: new Date().toISOString(),
           expiresAt: calcExpiresAt(org.membershipFeeInterval),
@@ -4189,9 +4272,16 @@ router.post(
         });
       }
 
-      const { error: insertError } = await db
-        .from("org_members")
-        .insert(records.map(mapMemberToDB));
+      const claimExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      const rows = records.map((m) => {
+        const claimCode = crypto.randomBytes(6).toString("hex").toUpperCase();
+        claims.push({ memberId: m.id, email: m.memberEmail ?? "", claimCode });
+        return { ...mapMemberToDB(m), claim_code_hash: hashClaimCode(claimCode), claim_expires_at: claimExpiry };
+      });
+      let { error: insertError } = await db.from("org_members").insert(rows);
+      if (insertError && /claim_code/.test(String((insertError as any).message || ""))) {
+        ({ error: insertError } = await db.from("org_members").insert(records.map(mapMemberToDB)));
+      }
       if (insertError) {
         if (insertError.code === "23505") {
           res.status(409).json({ error: "Duplicate member email in import. Nothing was imported.", code: "DUPLICATE_MEMBER" });
@@ -4200,7 +4290,7 @@ router.post(
         throw insertError;
       }
       await recountActiveMembers(org.id).catch(() => {});
-
+      const a = actorOf(res); await auditLog(org.id, a.type, a.id, "members.bulk_import", "member", "", { count: records.length });
       const freshOrg = (await fetchOrgById(org.id)) ?? org;
       res.json({
         success: true,
@@ -4208,6 +4298,8 @@ router.post(
         // Roster DTOs only: verification tokens are NEVER returned to
         // the manager (a leaked import response must not mint passes).
         members: records.map(rosterMemberDTO),
+        claims,
+        claimNote: "Give each member their one-time claim code (shown once, expires in 30 days). They claim with email + code + consent; the pass activates on claim.",
         organization: managerOrgDTO(freshOrg),
       });
     } catch {
@@ -4381,6 +4473,12 @@ interface QrPayload {
   jti: string;
 }
 
+/** Per-org gate key derived from the server secret: issued only inside an
+ * authorized gate snapshot so staff devices can verify QR HMACs offline.
+ * Compromise forges QRs for that org only; rotate QR_SIGNING_SECRET to revoke. */
+function gateKeyForOrg(orgId: string, secret: string): string {
+  return crypto.createHmac("sha256", secret).update(`nascard-gate:${orgId}`).digest("hex");
+}
 function signQrToken(payload: QrPayload, secret: string): string {
   const payloadB64 = base64UrlEncode(Buffer.from(JSON.stringify(payload), "utf8"));
   const sig = crypto
@@ -4517,7 +4615,7 @@ router.post(
         jti: crypto.randomBytes(9).toString("hex"),
       };
       res.json({
-        token: signQrToken(payload, secret),
+        token: signQrToken(payload, gateKeyForOrg(orgId, secret)),
         expiresAt: new Date(payload.exp * 1000).toISOString(),
         expiresInSeconds: QR_TOKEN_TTL_SECONDS,
       });
@@ -5043,7 +5141,7 @@ router.post(
 router.post(
   "/organizations/:id/verify",
   tokenVerifyRateLimit,
-  requireManagerPin,
+  requireManagerOrStaff(["scanner", "admin"]),
   async (req: Request, res: Response) => {
     try {
       const orgId = cappedString(req.params["id"], 128);
@@ -5065,7 +5163,7 @@ router.post(
           });
           return;
         }
-        const payload = verifySignedQrToken(token, secret);
+        const payload = verifySignedQrToken(token, gateKeyForOrg(orgId, secret));
         if (!payload || payload.orgId !== orgId) {
           res.json({ valid: false, reason: "UNKNOWN_TOKEN", message: "No record found." });
           return;
@@ -5120,7 +5218,7 @@ router.post(
               ledger.status === "disputed"
                 ? "This pass is frozen while its payment is disputed."
                 : "This pass is frozen while its payment refund is pending.",
-            member: verifyMemberDTO(member),
+            member: verifyMemberDTO(member, org),
             organization: publicOrgDTO(org),
           });
           return;
@@ -5128,11 +5226,12 @@ router.post(
       }
 
       if (member.status !== "active") {
+        await scanLog(org.id, member.id, "denied", member.status, String(res.locals["managerAuthMethod"] ?? "manager"));
         res.json({
           valid: false,
           reason: member.status.toUpperCase(),
-          message: member.status === "expired" ? "Expired." : "Revoked.",
-          member: verifyMemberDTO(member),
+          message: member.status === "pending" ? "Pending organization approval." : member.status === "suspended" ? "Suspended." : member.status === "expired" ? "Expired." : "Revoked.",
+          member: verifyMemberDTO(member, org),
           organization: publicOrgDTO(org),
         });
         return;
@@ -5145,15 +5244,16 @@ router.post(
           valid: false,
           reason: "EXPIRED",
           message: "Pass expired.",
-          member: verifyMemberDTO({ ...member, status: "expired" }),
+          member: verifyMemberDTO({ ...member, status: "expired" }, org),
           organization: publicOrgDTO(org),
         });
         return;
       }
 
+      await scanLog(org.id, member.id, "granted", "active", String(res.locals["managerAuthMethod"] ?? "manager"));
       res.json({
         valid: true,
-        member: verifyMemberDTO(member),
+        member: verifyMemberDTO(member, org),
         organization: publicOrgDTO(org),
         verifiedAt: new Date().toISOString(),
       });
@@ -5167,7 +5267,6 @@ router.post(
 router.delete(
   "/organizations/:id/members/:memberId",
   managerRateLimit,
-  requireDangerousRoutesEnabled,
   requireManagerPin,
   async (req: Request, res: Response) => {
     const org = mapOrgFromDB(res.locals["organizationRow"]);
@@ -5190,7 +5289,7 @@ router.delete(
 
     const { error } = await db
       .from("org_members")
-      .update({ status: "revoked" })
+      .update({ status: "revoked", verification_token: generateVerificationToken() })
       .eq("id", memberId)
       .eq("org_id", org.id);
     if (error) {
@@ -5198,6 +5297,7 @@ router.delete(
       return;
     }
     await recountActiveMembers(org.id);
+    const a = actorOf(res); await auditLog(org.id, a.type, a.id, "member.revoked", "member", memberId);
     res.json({ success: true, message: "Member revoked." });
   },
 );
@@ -5251,6 +5351,11 @@ router.post(
         res.json({ success: true, duplicate: true, payout: { ...priorPayout, accountNumber: maskAccountNumber(priorPayout.accountNumber) }, organization: managerOrgDTO(org) });
         return;
       }
+      if (org.verificationStatus === "suspended" || !canCollectOrgFees(org.verificationStatus, process.env.ALLOW_UNVERIFIED_ORG_FEES === "true")) { res.status(403).json({ error: "Organization verification is required before payouts.", code: "ORG_UNVERIFIED" }); return; }
+      const available = payoutAvailableGhs(currentNetBalance, Number(process.env.PAYOUT_RESERVE_PCT ?? 10));
+      if (amountGhs > available) { res.status(400).json({ error: `Only GH₵${available.toFixed(2)} is available after the refund/chargeback reserve.`, code: "PAYOUT_RESERVE", payoutAvailable: available }); return; }
+      const dayTotal = (org.payoutHistory ?? []).filter((e: any) => Date.now() - new Date(e.requestedAt).getTime() < 86400000 && e.status !== "failed").reduce((sum: number, e: any) => sum + (Number(e.amount) || 0), 0);
+      if (dayTotal + amountGhs > Number(process.env.PAYOUT_DAILY_CAP_GHS ?? 50000)) { res.status(409).json({ error: "Daily payout limit reached.", code: "PAYOUT_DAILY_CAP" }); return; }
       const bankCode = cappedString(body["bankCode"], 30).toUpperCase();
       const bankName = cappedString(body["bankName"], 80);
       const accountNumber = cappedString(body["accountNumber"], 40).replace(/\s/g, "");
@@ -5288,6 +5393,19 @@ router.post(
         });
         if (error) console.error(`[ORG] Withdrawal reservation release failed for org ${org.id}; reconciliation required`);
       };
+      // First destination binding: name-enquiry + 24h cooling before money moves.
+      if (!bound) {
+        const resolveRes = await paystackRequest("GET", `/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`, undefined);
+        const resolvedName = cappedString(resolveRes?.data?.account_name, 120);
+        if (!resolveRes?.status || !resolvedName) { await releaseReservation(); res.status(502).json({ error: "Payout account name could not be verified. No funds were moved." }); return; }
+        const norm = (v: string) => v.toLowerCase().replace(/[^a-z ]/g, "").split(/\s+/).filter(Boolean);
+        const overlap = norm(resolvedName).filter((w) => norm(accountName).includes(w)).length;
+        if (overlap === 0) { await releaseReservation(); res.status(403).json({ error: "Payout account name does not match the bank record.", code: "PAYOUT_NAME_MISMATCH" }); return; }
+        await db.from("organizations").update({ payout_bank_details: { bankCode, bankName, accountNumber, accountName: resolvedName }, payout_destination_bound_at: new Date().toISOString(), payout_cooling_until: new Date(Date.now() + Number(process.env.PAYOUT_COOLING_HOURS ?? 72) * 3600000).toISOString() }).eq("id", org.id);
+        await releaseReservation();
+        res.status(409).json({ error: "Payout destination verified and bound. For security, the first payout can be made after the cooling period.", code: "PAYOUT_COOLING" }); return;
+      }
+      if (org.payoutCoolingUntil && new Date(org.payoutCoolingUntil).getTime() > Date.now()) { await releaseReservation(); res.status(409).json({ error: "Payout destination is in its cooling period.", code: "PAYOUT_COOLING" }); return; }
       const isMoMo = ["MTN", "VODAFONE", "AIRTELTIGO"].includes(bankCode);
       const recipientRes = await paystackRequest("POST", "/transferrecipient", {
         type: isMoMo ? "mobile_money" : "ghipss",
@@ -5305,7 +5423,9 @@ router.post(
         return;
       }
 
-      const reference = `WD-${crypto.randomBytes(8).toString("hex")}`;
+      const reference = `WD-${crypto.createHash("sha256").update(`${org.id}:${idempotencyKey}`).digest("hex").slice(0, 24)}`;
+      const { error: payoutClaimError } = await db.from("org_payouts").insert({ org_id: org.id, idempotency_key: idempotencyKey, reference, amount_ghs: amountGhs, status: "processing", bank_code: bankCode, account_number_masked: maskAccountNumber(accountNumber) });
+      if (payoutClaimError) { await releaseReservation(); res.status(409).json({ error: "This payout was already submitted or payout records are unavailable. No money was moved.", code: "PAYOUT_DUPLICATE" }); return; }
       const transferRes = await paystackRequest("POST", "/transfer", {
         source: "balance",
         amount: amountPesewas,
@@ -5397,5 +5517,206 @@ router.post(
     res.json({ ok: true, organization: managerOrgDTO(fresh) });
   },
 );
+
+
+// ─── Production org endpoints (2026-12-16 deep audit) ───────────────────────
+// Settings (approval queue toggle, fee/fields edits with guardrails)
+router.patch("/organizations/:id/settings", managerRateLimit, requireManagerPin, async (req: Request, res: Response) => {
+  const org = mapOrgFromDB(res.locals["organizationRow"]);
+  const body = isRecord(req.body) ? req.body : {};
+  const update: Record<string, unknown> = {};
+  if (typeof body["joinApprovalRequired"] === "boolean") update["join_approval_required"] = body["joinApprovalRequired"];
+  if (typeof body["requirePhoto"] === "boolean") update["require_photo"] = body["requirePhoto"];
+  if (body["description"] !== undefined) update["description"] = cappedString(body["description"], 1000);
+  if (body["location"] !== undefined) update["location"] = cappedString(body["location"], 200);
+  if (body["membershipFee"] !== undefined) {
+    const fee = Number(body["membershipFee"]);
+    if (!Number.isFinite(fee) || fee < 0 || fee > 100000) { res.status(400).json({ error: "Invalid membership fee." }); return; }
+    update["membership_fee"] = Math.round(fee * 100) / 100;
+    const iv = cappedString(body["membershipFeeInterval"], 20);
+    update["membership_fee_interval"] = fee === 0 ? "free" : ["one_time","monthly","yearly"].includes(iv) ? iv : org.membershipFeeInterval === "free" ? "one_time" : org.membershipFeeInterval;
+  }
+  if (Array.isArray(body["customFields"])) update["custom_fields"] = sanitizeCustomFieldSchema(body["customFields"]);
+  if (!Object.keys(update).length) { res.status(400).json({ error: "No settings provided." }); return; }
+  const { error } = await db.from("organizations").update(update).eq("id", org.id);
+  if (error) { res.status(500).json({ error: "Failed to update settings. Run the production migration first." }); return; }
+  const a = actorOf(res); await auditLog(org.id, a.type, a.id, "org.settings", "organization", org.id, { keys: Object.keys(update) });
+  const fresh = (await fetchOrgById(org.id)) ?? org;
+  res.json({ organization: managerOrgDTO(fresh) });
+});
+
+// Verification request (manager) + platform-admin decision + name report
+router.post("/organizations/:id/verification/request", managerRateLimit, requireManagerPin, async (req: Request, res: Response) => {
+  const org = mapOrgFromDB(res.locals["organizationRow"]);
+  const body = isRecord(req.body) ? req.body : {};
+  const evidence = cappedString(body["evidence"], 1000);
+  if (evidence.length < 10) { res.status(400).json({ error: "Describe your organization and provide registration/website evidence (at least 10 characters)." }); return; }
+  const { error } = await db.from("organizations").update({ verification_status: "pending", verification_requested_at: new Date().toISOString(), verification_note: evidence }).eq("id", org.id);
+  if (error) { res.status(500).json({ error: "Verification request failed. Run the production migration first." }); return; }
+  const a = actorOf(res); await auditLog(org.id, a.type, a.id, "org.verification_requested", "organization", org.id);
+  res.json({ ok: true, verificationStatus: "pending", message: "Verification requested. Fee collection stays off until nascard verifies this organization." });
+});
+router.post("/organizations/:id/verification/decision", managerRateLimit, async (req: Request, res: Response) => {
+  if (!(await isPlatformAdmin(req))) { res.status(403).json({ error: "Platform admin only.", code: "PLATFORM_ADMIN_REQUIRED" }); return; }
+  const orgId = cappedString(req.params["id"], 128);
+  const body = isRecord(req.body) ? req.body : {};
+  const decision = cappedString(body["decision"], 20);
+  if (!["verified","rejected","suspended","unverified"].includes(decision)) { res.status(400).json({ error: "Decision must be verified, rejected, suspended or unverified." }); return; }
+  const { error } = await db.from("organizations").update({ verification_status: decision, verified_at: decision === "verified" ? new Date().toISOString() : null, verification_note: cappedString(body["note"], 1000) || null }).eq("id", orgId);
+  if (error) { res.status(500).json({ error: "Decision failed." }); return; }
+  await auditLog(orgId, "platform_admin", "admin", `org.verification_${decision}`, "organization", orgId);
+  res.json({ ok: true, verificationStatus: decision });
+});
+router.post("/organizations/:id/name-report", shareLinkRateLimit, async (req: Request, res: Response) => {
+  const orgId = cappedString(req.params["id"], 128);
+  const body = isRecord(req.body) ? req.body : {};
+  const email = normalizeEmail(body["reporterEmail"]); const reason = cappedString(body["reason"], 1000);
+  if (!isValidEmail(email) || reason.length < 10) { res.status(400).json({ error: "Reporter email and a reason are required." }); return; }
+  const org = await fetchOrgById(orgId); if (!org) { res.status(404).json({ error: "Organization not found" }); return; }
+  const { error } = await db.from("org_name_reports").insert({ org_id: orgId, reporter_email: email, reason, status: "open" });
+  if (error) { res.status(500).json({ error: "Report failed." }); return; }
+  await auditLog(orgId, "public", email, "org.name_reported", "organization", orgId);
+  res.status(201).json({ ok: true, message: "Report received. nascard will review this organization's identity." });
+});
+
+// Staff roles (scanner/admin/viewer codes, shown once, hashed at rest)
+router.post("/organizations/:id/staff", managerRateLimit, requireManagerPin, async (req: Request, res: Response) => {
+  const org = mapOrgFromDB(res.locals["organizationRow"]);
+  const body = isRecord(req.body) ? req.body : {};
+  const role = cappedString(body["role"], 20);
+  if (!["scanner","admin","viewer"].includes(role)) { res.status(400).json({ error: "Role must be scanner, admin or viewer." }); return; }
+  const code = crypto.randomBytes(8).toString("hex").toUpperCase();
+  const id = randomId("staff");
+  const { error } = await db.from("org_staff").insert({ id, org_id: org.id, email: normalizeEmail(body["email"]) || null, label: cappedString(body["label"], 80) || role, role, code_hash: hashClaimCode(code), code_expires_at: new Date(Date.now() + 90*86400000).toISOString() });
+  if (error) { res.status(500).json({ error: "Staff creation failed. Run the production migration first." }); return; }
+  const a = actorOf(res); await auditLog(org.id, a.type, a.id, "staff.created", "staff", id, { role });
+  res.status(201).json({ ok: true, staff: { id, role, label: cappedString(body["label"], 80) || role }, staffCode: code, note: "Shown once. Give it to the staff member; it expires in 90 days and can be revoked." });
+});
+router.get("/organizations/:id/staff", managerRateLimit, requireManagerPin, async (req: Request, res: Response) => {
+  const org = mapOrgFromDB(res.locals["organizationRow"]);
+  const { data, error } = await db.from("org_staff").select("id,email,label,role,code_expires_at,revoked_at,created_at").eq("org_id", org.id).order("created_at", { ascending: false }).limit(200);
+  if (error) { res.status(500).json({ error: "Failed to fetch staff." }); return; }
+  res.json({ staff: data ?? [] });
+});
+router.delete("/organizations/:id/staff/:staffId", managerRateLimit, requireManagerPin, async (req: Request, res: Response) => {
+  const org = mapOrgFromDB(res.locals["organizationRow"]);
+  const staffId = cappedString(req.params["staffId"], 128);
+  const { error } = await db.from("org_staff").update({ revoked_at: new Date().toISOString() }).eq("id", staffId).eq("org_id", org.id);
+  if (error) { res.status(500).json({ error: "Failed to revoke staff." }); return; }
+  const a = actorOf(res); await auditLog(org.id, a.type, a.id, "staff.revoked", "staff", staffId);
+  res.json({ ok: true });
+});
+
+// Member lifecycle: approve / reject / suspend / reactivate
+async function memberLifecycle(req: Request, res: Response, action: string) {
+  const org = mapOrgFromDB(res.locals["organizationRow"]);
+  const memberId = cappedString(req.params["memberId"], 128);
+  const { data: row } = await db.from("org_members").select("*").eq("id", memberId).eq("org_id", org.id).maybeSingle();
+  if (!row) { res.status(404).json({ error: "Member not found." }); return; }
+  const member = mapMemberFromDB(row);
+  const a = actorOf(res);
+  if (action === "approve") {
+    if (member.status !== "pending") { res.status(409).json({ error: `Only pending members can be approved (current: ${member.status}).` }); return; }
+    const active = await countActiveMembers(org.id).catch(() => effectiveMemberLimit(org));
+    if (active >= effectiveMemberLimit(org)) { res.status(409).json({ error: "Member limit reached.", code: "MEMBER_LIMIT_REACHED" }); return; }
+    const { error } = await db.from("org_members").update({ status: "active", expires_at: calcExpiresAt(org.membershipFeeInterval) ?? null, approved_at: new Date().toISOString(), approved_by: a.id }).eq("id", memberId).eq("status", "pending");
+    if (error) { res.status(500).json({ error: "Approval failed." }); return; }
+  } else if (action === "reject") {
+    if (member.status !== "pending") { res.status(409).json({ error: "Only pending members can be rejected." }); return; }
+    const body = isRecord(req.body) ? req.body : {};
+    const { error } = await db.from("org_members").update({ status: "rejected", rejection_reason: cappedString(body["reason"], 500) || null, verification_token: generateVerificationToken() }).eq("id", memberId).eq("status", "pending");
+    if (error) { res.status(500).json({ error: "Rejection failed." }); return; }
+    // Paid + rejected: attempt Paystack refund; failure is reported, never hidden.
+    if (member.paystackReference && paystackConfigured()) {
+      const refund = await paystackRequest("POST", "/refund", { transaction: member.paystackReference }).catch(() => null);
+      await auditLog(org.id, a.type, a.id, refund?.status ? "member.refund_initiated" : "member.refund_failed", "member", memberId);
+      if (!refund?.status) { await recountActiveMembers(org.id).catch(() => {}); res.json({ ok: true, status: "rejected", refund: "failed", message: "Rejected, but the automatic refund failed — refund this payment manually in Paystack." }); return; }
+    }
+  } else if (action === "suspend") {
+    const { error } = await db.from("org_members").update({ status: "suspended" }).eq("id", memberId).eq("org_id", org.id);
+    if (error) { res.status(500).json({ error: "Suspend failed." }); return; }
+  } else if (action === "reactivate") {
+    if (!["suspended","revoked"].includes(member.status)) { res.status(409).json({ error: "Only suspended/revoked members can be reactivated." }); return; }
+    const { error } = await db.from("org_members").update({ status: "active", verification_token: generateVerificationToken(), expires_at: calcExpiresAt(org.membershipFeeInterval) ?? null }).eq("id", memberId).eq("org_id", org.id);
+    if (error) { res.status(500).json({ error: "Reactivate failed." }); return; }
+  }
+  await recountActiveMembers(org.id).catch(() => {});
+  await auditLog(org.id, a.type, a.id, `member.${action}`, "member", memberId);
+  res.json({ ok: true, action, memberId });
+}
+for (const action of ["approve","reject","suspend","reactivate"]) {
+  router.post(`/organizations/:id/members/:memberId/${action}`, managerRateLimit, requireManagerPin, (req, res) => { void memberLifecycle(req, res, action); });
+}
+
+// Bulk-import claim: email + one-time code + consent activates the pass
+router.post("/organizations/:id/claim-pass", joinRateLimit, async (req: Request, res: Response) => {
+  const orgId = cappedString(req.params["id"], 128);
+  const org = await fetchOrgById(orgId);
+  if (!org) { res.status(404).json({ error: "Organization not found" }); return; }
+  const body = isRecord(req.body) ? req.body : {};
+  const email = normalizeEmail(body["email"] ?? body["memberEmail"]);
+  const code = cappedString(body["claimCode"], 64);
+  const consentError = validateConsent(body, org.category);
+  if (consentError) { res.status(400).json({ error: consentError, code: "CONSENT_REQUIRED" }); return; }
+  if (!isValidEmail(email) || !code) { res.status(400).json({ error: "Email and claim code are required." }); return; }
+  const { data: row, error } = await db.from("org_members").select("*").eq("org_id", orgId).eq("claim_code_hash", hashClaimCode(code)).maybeSingle();
+  if (error || !row || normalizeEmail(row.member_email) !== email || row.status !== "pending") { res.status(404).json({ error: "No claimable pass found for that email and code.", code: "CLAIM_NOT_FOUND" }); return; }
+  if (row.claim_expires_at && new Date(row.claim_expires_at).getTime() <= Date.now()) { res.status(410).json({ error: "This claim code has expired. Ask the organization for a new one." }); return; }
+  const member = mapMemberFromDB(row);
+  const claimed: OrgMember = { ...member, status: "active", verificationToken: generateVerificationToken(), expiresAt: calcExpiresAt(org.membershipFeeInterval), ...consentFields(body) };
+  const { data: updated, error: updateError } = await db.from("org_members")
+    .update({ ...mapMemberToDB(claimed), claim_code_hash: null, claimed_at: new Date().toISOString() })
+    .eq("id", member.id).eq("status", "pending").select("id");
+  if (updateError || !updated?.length) { res.status(409).json({ error: "This pass was already claimed." }); return; }
+  await recountActiveMembers(org.id).catch(() => {});
+  await auditLog(org.id, "member", email, "member.claimed", "member", member.id);
+  res.status(201).json({ member: claimed, issuedCard: { id: claimed.cardId, ...issueCard(org, claimed) }, organization: publicOrgDTO(org) });
+});
+
+// Offline gate snapshot (staff/manager): minimized roster, 12h validity.
+// Offline checks compare memberId/expiry/token-hash against this cache;
+// revocations after download are invisible until refresh — stated in payload.
+router.get("/organizations/:id/gate-snapshot", tokenVerifyRateLimit, requireManagerOrStaff(["scanner","admin"]), async (req: Request, res: Response) => {
+  const orgId = cappedString(req.params["id"], 128);
+  const org = await fetchOrgById(orgId);
+  if (!org) { res.status(404).json({ error: "Organization not found" }); return; }
+  await autoExpireMembers(orgId);
+  const members: any[] = [];
+  for (let offset = 0; offset < 10000; offset += 1000) {
+    const { data, error } = await db.from("org_members").select("id,member_name,card_id,status,expires_at,verification_token,photo_uri")
+      .eq("org_id", orgId).eq("status", "active").range(offset, offset + 999);
+    if (error) { res.status(500).json({ error: "Snapshot failed." }); return; }
+    members.push(...(data ?? []));
+    if (!data || data.length < 1000) break;
+  }
+  const snapshot = {
+    orgId, orgName: org.name, verificationStatus: org.verificationStatus ?? "unverified",
+    generatedAt: new Date().toISOString(), validUntil: new Date(Date.now() + 12*3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 12*3600000).toISOString(),
+    gateSecret: qrSigningSecret() ? gateKeyForOrg(orgId, qrSigningSecret()) : undefined,
+    warning: "Offline snapshot: revocations/suspensions after generatedAt are not visible until refreshed. Refresh at least every 12 hours.",
+    members: members.map((m) => ({ id: m.id, memberName: m.member_name, cardId: m.card_id, status: m.status, expiresAt: m.expires_at, photoUri: typeof m.photo_uri === "string" && m.photo_uri.length <= 2048 ? m.photo_uri : null, tokenHash: sha256Hex(String(m.verification_token || "")) })),
+  };
+  const secret = qrSigningSecret();
+  const signature = secret ? crypto.createHmac("sha256", secret).update(JSON.stringify(snapshot)).digest("hex") : null;
+  await auditLog(orgId, String(res.locals["managerAuthMethod"] ?? "manager"), String(res.locals["staffId"] ?? "manager"), "gate.snapshot", "organization", orgId, { count: members.length });
+  res.json({ snapshot, signature });
+});
+
+// Audit + scan logs (manager)
+router.get("/organizations/:id/audit-log", managerRateLimit, requireManagerPin, async (req: Request, res: Response) => {
+  const org = mapOrgFromDB(res.locals["organizationRow"]);
+  const limit = Math.min(500, Math.max(1, Number(req.query["limit"]) || 100));
+  const { data, error } = await db.from("org_audit_log").select("*").eq("org_id", org.id).order("created_at", { ascending: false }).limit(limit);
+  if (error) { res.status(500).json({ error: "Audit log unavailable. Run the production migration first." }); return; }
+  res.json({ entries: data ?? [] });
+});
+router.get("/organizations/:id/scan-log", managerRateLimit, requireManagerPin, async (req: Request, res: Response) => {
+  const org = mapOrgFromDB(res.locals["organizationRow"]);
+  const limit = Math.min(500, Math.max(1, Number(req.query["limit"]) || 100));
+  const { data, error } = await db.from("org_scan_log").select("*").eq("org_id", org.id).order("created_at", { ascending: false }).limit(limit);
+  if (error) { res.status(500).json({ error: "Scan log unavailable. Run the production migration first." }); return; }
+  res.json({ entries: data ?? [] });
+});
 
 export default router;

@@ -136,6 +136,17 @@ export default function PaymentScreen() {
     setIsRecovering(true);
     try {
       const result = await recoverPass(orgId, reference, memberEmail || '');
+      if (result.pending) {
+        // Paid and awaiting manager approval: no pass yet, and the
+        // member must not pay again. Stop polling; recovery works
+        // after approval with the same reference.
+        verifyCalledRef.current = true;
+        setError(
+          result.message ||
+            'Your payment was received and your application is awaiting manager approval. Your pass will be issued once approved — do not pay again.',
+        );
+        return;
+      }
       verifyCalledRef.current = true;
       setError('');
       setPaymentDone(true);
@@ -446,6 +457,17 @@ export default function PaymentScreen() {
         photoUri: photoUri || null,
         customFieldsData: fields,
       });
+
+      if (result.pending) {
+        setPaymentDone(false);
+        setError(
+          result.message ||
+            'Your payment was received and your application is awaiting manager approval. Your pass will be issued once approved — do not pay again.',
+        );
+        verifyCalledRef.current = true;
+        setIsVerifying(false);
+        return;
+      }
 
       setPaymentDone(true);
       setTimeout(() => {

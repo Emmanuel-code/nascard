@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canCollectOrgFees,
+  cleanMemberFormData,
+  gateCustomFields,
+  hashClaimCode,
   inviteAcceptable,
+  memberIdFromForm,
+  payoutAvailableGhs,
+  validateConsent,
+  validateFieldTypes,
   normalizeOrgName,
   TIER_RANK,
   validateMemberForm,
@@ -38,7 +46,7 @@ test("member form enforces required fields, photo and ID mode", () => {
   };
   assert.match(validateMemberForm(org, {}, null), /Student ID/);
   assert.match(validateMemberForm(org, { member_id: "S1" }, null), /photo/);
-  assert.equal(validateMemberForm(org, { member_id: "S1" }, "file:///p.jpg"), null);
+  assert.equal(validateMemberForm(org, { member_id: "S1" }, "data:image/jpeg;base64,/9j/abc="), null);
 });
 
 // ─── Re-audit (2026-12-16 second pass) source-level regression guards ────
@@ -110,7 +118,7 @@ test("amount binding, Paystack-fee-aware credit, currency gate", () => {
 
 test("bulk import never returns tokens; scanner DTO has photo + custom fields", () => {
   assert.match(orgRoutes, /members: records\.map\(rosterMemberDTO\)/);
-  assert.match(orgRoutes, /photoUri: member\.photoUri \?\? null,\s*customFieldsData: member\.customFieldsData/);
+  assert.match(orgRoutes, /customFieldsData: org \? gateCustomFields/);
 });
 
 test("pro renewal does not bare-upsert on the expression unique index", () => {
@@ -136,4 +144,36 @@ test("withdrawals remain kill-switched off by default", () => {
   assert.match(orgRoutes, /"\/organizations\/:id\/withdraw",\s*managerRateLimit,\s*requireWithdrawalsEnabled/);
   assert.match(migration, /credit_org_member_payment_once/);
   assert.match(migration, /clawback_org_member_payment_once/);
+});
+
+test("production: verification fee gate, consent, form types, minimization", () => {
+  assert.equal(canCollectOrgFees("unverified", false), false);
+  assert.equal(canCollectOrgFees("verified", false), true);
+  assert.equal(canCollectOrgFees("suspended", true), true); // env override only; suspended blocked separately in routes
+  assert.match(validateConsent({}), /privacy/);
+  assert.match(validateConsent({ consentAccepted: true }), /under 18/);
+  assert.match(validateConsent({ consentAccepted: true, isMinor: true }), /guardian/);
+  assert.equal(validateConsent({ consentAccepted: true, isMinor: true, guardianName: "Ama", guardianContact: "0240000000", guardianConsent: true }), null);
+  const org = { customFields: [
+    { id: "f1", label: "Student ID", required: true, key: "studentId", type: "text" },
+    { id: "f2", label: "Ghana Card Number", required: false, key: "ghanaCard", type: "text" },
+    { id: "f3", label: "Age", required: false, key: "age", type: "number" },
+    { id: "f4", label: "Class", required: false, key: "class", type: "text" },
+  ]};
+  const clean = cleanMemberFormData(org, { studentId: "S9", ghanaCard: "GHA-123456789-0", age: "abc", class: "2A", injected: "x" });
+  assert.equal(clean.injected, undefined);
+  assert.match(validateFieldTypes(org, clean), /Age must be a number/);
+  assert.equal(memberIdFromForm(org, clean), "S9");
+  const gate = gateCustomFields(org, { ...clean, age: "17" });
+  assert.equal(gate["Ghana Card Number"], undefined);
+  assert.equal(gate["Class"], "2A");
+  assert.equal(payoutAvailableGhs(1000, 10), 900);
+  assert.equal(hashClaimCode(" ab12 "), hashClaimCode("AB12"));
+});
+test("production routes: approval, staff, revoke, claim, snapshot, logs, payout safety", () => {
+  for (const frag of ["verification/request","verification/decision","name-report","/staff","members/:memberId/${action}","claim-pass","gate-snapshot","audit-log","scan-log","ORG_UNVERIFIED","CONSENT_REQUIRED","PAYOUT_COOLING","PAYOUT_RESERVE","org_payouts","requireManagerOrStaff","pendingMemberResponse","membersByEmail","duplicateMemberId"]) {
+    assert.ok(orgRoutes.includes(frag), frag);
+  }
+  assert.doesNotMatch(orgRoutes, /official digital membership ID/);
+  assert.doesNotMatch(orgRoutes, /custom_fields_data: sanitizeCustomFieldsData\(body\["customFieldsData"\]\),\n          photo_uri: photoUriForPaystackMetadata/);
 });

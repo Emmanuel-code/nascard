@@ -21,6 +21,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useOrg } from '@/contexts/OrgContext';
 import { useColors } from '@/hooks/useColors';
+import type { GateSnapshot } from '@/lib/orgGate';
 
 type VerificationResult = {
   valid: boolean;
@@ -29,6 +30,7 @@ type VerificationResult = {
   member?: any;
   organization?: any;
   verifiedAt?: string;
+  offline?: boolean;
 };
 
 export default function StaffScannerScreen() {
@@ -36,12 +38,30 @@ export default function StaffScannerScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { orgId: orgIdParam } = useLocalSearchParams<{ orgId?: string }>();
-  const { verifyMemberQR, managedOrgs } = useOrg();
+  const {
+    verifyMemberQR,
+    managedOrgs,
+    getStaffCode,
+    saveStaffCode,
+    clearStaffCode,
+    downloadGateSnapshot,
+    getCachedGateSnapshot,
+  } = useOrg();
   // Verification is per-organization with manager authorization; there is
   // no global verify. Manage passes orgId; opened without one, the staff
   // member picks an organization this device manages.
   const [selectedOrgId, setSelectedOrgId] = useState<string | undefined>(orgIdParam || undefined);
   const selectedOrg = managedOrgs.find((o) => o.id === selectedOrgId);
+
+  // Gate staff (non-manager) access: organization ID + staff/scanner
+  // code, stored on this device only and sent as x-staff-code.
+  const [orgIdInput, setOrgIdInput] = useState('');
+  const [staffCodeInput, setStaffCodeInput] = useState('');
+  const [savedStaffCode, setSavedStaffCode] = useState<string | null>(null);
+  const [staffNotice, setStaffNotice] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<GateSnapshot | null>(null);
+  const [snapshotBusy, setSnapshotBusy] = useState(false);
+  const [offlineMode, setOfflineMode] = useState(false);
 
   const [permission, requestPermission] = useCameraPermissions();
   const [scanned, setScanned] = useState(false);
@@ -87,11 +107,86 @@ export default function StaffScannerScreen() {
     }
   }, [verificationResult]);
 
+  useEffect(() => {
+    let cancelled = false;
+    if (!selectedOrgId) {
+      setSavedStaffCode(null);
+      setSnapshot(null);
+      return;
+    }
+    Promise.all([getStaffCode(selectedOrgId), getCachedGateSnapshot(selectedOrgId)])
+      .then(([code, cached]) => {
+        if (cancelled) return;
+        setSavedStaffCode(code);
+        setSnapshot(cached);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedOrgId, getStaffCode, getCachedGateSnapshot]);
+
+  const handleSaveStaffAccess = async () => {
+    const orgId = (selectedOrgId || orgIdInput.trim()) || undefined;
+    const code = staffCodeInput.trim();
+    if (!orgId) {
+      setStaffNotice('Enter the organization ID your manager gave you, then the staff code.');
+      return;
+    }
+    if (!code) {
+      setStaffNotice('Enter the staff/scanner code your manager created for you.');
+      return;
+    }
+    try {
+      await saveStaffCode(orgId, code);
+      setSelectedOrgId(orgId);
+      setSavedStaffCode(code);
+      setStaffCodeInput('');
+      setStaffNotice('Staff code saved on this device. It will be sent with each verification for this organization.');
+    } catch {
+      setStaffNotice('The staff code could not be saved on this device. Verification will need manager sign-in instead.');
+    }
+  };
+
+  const handleClearStaffCode = async () => {
+    if (!selectedOrgId) return;
+    await clearStaffCode(selectedOrgId).catch(() => {});
+    setSavedStaffCode(null);
+    setStaffNotice('Staff code removed from this device.');
+  };
+
+  const handleDownloadSnapshot = async () => {
+    const orgId = selectedOrgId || orgIdInput.trim();
+    if (!orgId || snapshotBusy) {
+      if (!orgId) setStaffNotice('Choose or enter the organization first, then download its gate snapshot.');
+      return;
+    }
+    setSnapshotBusy(true);
+    setStaffNotice(null);
+    try {
+      const downloaded = await downloadGateSnapshot(orgId, savedStaffCode || staffCodeInput.trim() || null);
+      setSelectedOrgId(orgId);
+      setSnapshot(downloaded);
+      setStaffNotice(
+        `Gate snapshot downloaded: ${downloaded.members.length} member${downloaded.members.length === 1 ? '' : 's'} cached for offline verification.`,
+      );
+    } catch (e: any) {
+      setStaffNotice(
+        e?.message ||
+          'The gate snapshot could not be downloaded. Offline verification still uses any older snapshot on this device.',
+      );
+    } finally {
+      setSnapshotBusy(false);
+    }
+  };
+
   const performVerify = async (token: string) => {
-    // The scanned token is passed to the server exactly as scanned —
-    // signed nq1. tokens are verified server-side. Nothing is parsed,
-    // decoded or accepted offline on this device: no connection or no
-    // server confirmation means no access.
+    // Online, the scanned token is passed to the server exactly as
+    // scanned — signed nq1. tokens are verified server-side. Offline
+    // (explicit offline mode, or the server is unreachable), the token
+    // is only accepted if its signature verifies against the downloaded
+    // gate snapshot and the member is active, not revoked, not expired
+    // (lib/orgGate). Anything unverifiable denies access.
     if (!token) return;
     if (!selectedOrgId) {
       setVerificationResult({
@@ -103,7 +198,10 @@ export default function StaffScannerScreen() {
     }
     setIsVerifying(true);
     try {
-      const res = await verifyMemberQR(token, selectedOrgId);
+      const res = await verifyMemberQR(token, selectedOrgId, {
+        staffCode: savedStaffCode,
+        offline: offlineMode,
+      });
       setVerificationResult(res);
       await Haptics.notificationAsync(
         res?.valid ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Error
@@ -197,7 +295,7 @@ export default function StaffScannerScreen() {
         <View style={[StyleSheet.absoluteFillObject, styles.webFallback]}>
           <Ionicons name="scan-outline" size={72} color="#1E3A5F" />
           <Text style={styles.webFallbackText}>Gate Scanner Ready</Text>
-          <Text style={styles.webFallbackSub}>Point camera at the member's live signed QR code{`\n`}or paste that signed code manually below. Verification needs a connection.</Text>
+          <Text style={styles.webFallbackSub}>Point camera at the member's live signed QR code{`\n`}or paste that signed code manually below. Verification uses the server, or the downloaded gate snapshot when offline.</Text>
         </View>
       )}
 
@@ -243,7 +341,12 @@ export default function StaffScannerScreen() {
       </View>
 
       {/* Footer Manual Entry */}
-      <View style={[styles.footerOverlay, { paddingBottom: insets.bottom + 16 }]}>
+      <ScrollView
+        style={[styles.footerOverlay, { maxHeight: '58%' }]}
+        contentContainerStyle={{ gap: 10, paddingBottom: insets.bottom + 16 }}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         {!permission?.granted && Platform.OS !== 'web' ? (
           <TouchableOpacity style={styles.permBtn} onPress={requestPermission} accessibilityLabel="Allow camera access" accessibilityRole="button">
             <Ionicons name="camera" size={18} color="#000000" />
@@ -278,10 +381,120 @@ export default function StaffScannerScreen() {
         {!selectedOrgId ? (
           <Text style={{ color: '#FCA5A5', fontSize: 13, fontFamily: 'Inter_600SemiBold', textAlign: 'center' }}>
             {managedOrgs.length === 0
-              ? 'Open the scanner from an organization dashboard you manage — passes are verified per organization.'
-              : 'Choose the organization above before scanning.'}
+              ? 'Passes are verified per organization. Managers: open the scanner from your dashboard. Gate staff: enter the organization ID and staff code below.'
+              : 'Choose the organization above, or enter an organization ID and staff code below.'}
           </Text>
         ) : null}
+
+        {/* Gate staff access + offline snapshot */}
+        <View
+          style={{
+            backgroundColor: 'rgba(15,23,42,0.92)',
+            borderWidth: 1,
+            borderColor: '#1E3A5F',
+            borderRadius: 14,
+            padding: 10,
+            gap: 8,
+          }}
+        >
+          {!orgIdParam ? (
+            <TextInput
+              style={[styles.manualInput, { height: 42 }]}
+              placeholder="Organization ID (gate staff)"
+              accessibilityLabel="Organization ID for gate staff verification"
+              placeholderTextColor="#64748B"
+              value={orgIdInput}
+              onChangeText={setOrgIdInput}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+          ) : null}
+          {savedStaffCode ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Ionicons name="key" size={15} color="#38BDF8" />
+              <Text style={{ flex: 1, color: '#E2E8F0', fontSize: 12, fontFamily: 'Inter_600SemiBold' }}>
+                Staff code saved on this device for this organization.
+              </Text>
+              <TouchableOpacity
+                onPress={handleClearStaffCode}
+                accessibilityLabel="Remove saved staff code"
+                accessibilityRole="button"
+                style={{ padding: 4 }}
+              >
+                <Text style={{ color: '#FCA5A5', fontSize: 12, fontFamily: 'Inter_700Bold' }}>Remove</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <View style={styles.manualRow}>
+              <TextInput
+                style={[styles.manualInput, { height: 42 }]}
+                placeholder="Staff / scanner code"
+                accessibilityLabel="Staff scanner code from your manager"
+                placeholderTextColor="#64748B"
+                value={staffCodeInput}
+                onChangeText={setStaffCodeInput}
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+              />
+              <TouchableOpacity
+                style={[styles.verifyBtn, { height: 42 }]}
+                onPress={handleSaveStaffAccess}
+                accessibilityLabel="Save staff code on this device"
+                accessibilityRole="button"
+              >
+                <Text style={styles.verifyBtnText}>SAVE</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <TouchableOpacity
+              style={[styles.verifyBtn, { flex: 1, height: 42, opacity: snapshotBusy ? 0.6 : 1 }]}
+              onPress={handleDownloadSnapshot}
+              disabled={snapshotBusy}
+              accessibilityLabel="Download offline gate snapshot"
+              accessibilityRole="button"
+            >
+              <Ionicons name="download-outline" size={16} color="#0F172A" />
+              <Text style={styles.verifyBtnText}>
+                {snapshotBusy ? 'Downloading…' : 'Download Gate Snapshot'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                styles.verifyBtn,
+                {
+                  height: 42,
+                  backgroundColor: offlineMode ? '#F59E0B' : 'rgba(15,23,42,0.9)',
+                  borderWidth: 1,
+                  borderColor: offlineMode ? '#F59E0B' : '#1E3A5F',
+                },
+              ]}
+              onPress={() => setOfflineMode((v) => !v)}
+              accessibilityLabel="Verify offline against downloaded snapshot"
+              accessibilityRole="switch"
+              accessibilityState={{ checked: offlineMode }}
+            >
+              <Text style={[styles.verifyBtnText, { color: offlineMode ? '#0F172A' : '#E2E8F0' }]}>
+                Offline {offlineMode ? 'ON' : 'OFF'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={{ color: 'rgba(255,255,255,0.65)', fontSize: 11, fontFamily: 'Inter_400Regular', lineHeight: 15 }}>
+            {snapshot
+              ? `Snapshot on this device: ${snapshot.members.length} member${snapshot.members.length === 1 ? '' : 's'}${
+                  snapshot.downloadedAt || snapshot.generatedAt
+                    ? ` · downloaded ${new Date(snapshot.downloadedAt || snapshot.generatedAt || '').toLocaleString()}`
+                    : ''
+                }. Offline checks deny revoked, pending and expired passes.`
+              : 'No gate snapshot downloaded yet. Download one while online (manager sign-in or staff code) so passes can be verified without a connection.'}
+          </Text>
+          {staffNotice ? (
+            <Text style={{ color: '#7DD3FC', fontSize: 12, fontFamily: 'Inter_600SemiBold', lineHeight: 16 }}>
+              {staffNotice}
+            </Text>
+          ) : null}
+        </View>
         <View style={styles.manualRow}>
           <TextInput
             style={styles.manualInput}
@@ -311,7 +524,7 @@ export default function StaffScannerScreen() {
           pass (starts with nq1., expires in about 60 seconds). Member codes and old
           static tokens will be rejected.
         </Text>
-      </View>
+      </ScrollView>
 
       {/* Verification Result Modal */}
       <Modal visible={!!verificationResult} transparent animationType="none">
@@ -389,6 +602,7 @@ export default function StaffScannerScreen() {
                     <Ionicons name="time-outline" size={13} color="rgba(255,255,255,0.5)" />
                     <Text style={styles.timestampText}>
                       {isValid ? 'Verified' : 'Checked'} at {verifiedTime}
+                      {verificationResult?.offline ? ' · offline snapshot' : ''}
                     </Text>
                   </View>
                 </View>

@@ -1,6 +1,16 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { Card, CustomFieldSchema, Organization, OrgMember } from '@/types/card';
+import {
+  cacheGateSnapshot,
+  clearStaffCode,
+  getCachedGateSnapshot,
+  getStaffCode,
+  saveStaffCode,
+  verifySignedQrOffline,
+  type GateSnapshot,
+  type GateVerifyResult,
+} from '@/lib/orgGate';
 import { useCards } from './CardContext';
 import { useAuth } from './AuthContext';
 
@@ -187,12 +197,71 @@ export function mergeServerOrg(local: Organization | undefined, server: Organiza
     payoutBankDetails: server.payoutBankDetails || local.payoutBankDetails,
     payoutHistory: server.payoutHistory || local.payoutHistory,
     coAdmins: server.coAdmins || local.coAdmins,
+    verificationStatus: server.verificationStatus ?? local.verificationStatus,
+    joinApprovalRequired: server.joinApprovalRequired ?? local.joinApprovalRequired,
   } as Organization;
 }
 
 function notAvailable(feature: string): Error {
   return new Error(
     `${feature} is not available yet. It needs a server update before it can be done safely, so nothing was changed.`,
+  );
+}
+
+/** Consent + minor declaration captured on the join screen. */
+export interface JoinConsent {
+  consentAccepted: boolean;
+  isMinor: boolean;
+  guardianName?: string;
+  guardianContact?: string;
+  guardianConsent?: boolean;
+}
+
+/**
+ * Join/payment outcome. When the org requires manager approval the
+ * server creates a pending application and issues NO pass yet —
+ * `pending: true` with `card: null`. Callers must not navigate to a
+ * card or announce a pass in that case.
+ */
+export type JoinResult =
+  | { pending: false; card: Card; member: OrgMember; organization: Organization }
+  | { pending: true; card: null; member: OrgMember | null; organization: Organization; message?: string };
+
+function assertJoinConsent(consent: JoinConsent | undefined): JoinConsent {
+  if (!consent?.consentAccepted) {
+    throw new Error(
+      'Please read the privacy notice and tick the consent box before joining. No pass was issued and no charge was made.',
+    );
+  }
+  if (consent.isMinor) {
+    if (!consent.guardianName?.trim() || !consent.guardianContact?.trim()) {
+      throw new Error(
+        'For a member under 18, a parent/guardian name and contact are required. No pass was issued and no charge was made.',
+      );
+    }
+    if (!consent.guardianConsent) {
+      throw new Error(
+        'A parent/guardian must consent for a member under 18 to join. No pass was issued and no charge was made.',
+      );
+    }
+  }
+  return {
+    consentAccepted: true,
+    isMinor: Boolean(consent.isMinor),
+    guardianName: consent.isMinor ? consent.guardianName?.trim() : undefined,
+    guardianContact: consent.isMinor ? consent.guardianContact?.trim() : undefined,
+    guardianConsent: consent.isMinor ? true : undefined,
+  };
+}
+
+function isPendingJoinResponse(json: any): boolean {
+  return Boolean(
+    json &&
+      !json.issuedCard &&
+      (json.pending === true ||
+        json.status === 'pending' ||
+        json.member?.status === 'pending' ||
+        json.application?.status === 'pending'),
   );
 }
 
@@ -209,8 +278,8 @@ interface OrgContextValue {
       inviteCode: string;
       customFieldsData: Record<string, string>;
       photoUri?: string | null;
-    },
-  ) => Promise<{ card: Card; member: OrgMember; organization: Organization }>;
+    } & JoinConsent,
+  ) => Promise<JoinResult>;
   /** Throws on server/network failure — never returns a stale cache as live. */
   getOrgMembers: (orgId: string) => Promise<OrgMember[]>;
   /**
@@ -228,15 +297,39 @@ interface OrgContextValue {
   verifyMemberQR: (
     token: string,
     orgId?: string,
-  ) => Promise<{
-    valid: boolean;
-    reason?: string;
-    message?: string;
-    member?: OrgMember;
-    organization?: Organization;
-    verifiedAt?: string;
-  }>;
+    options?: { staffCode?: string | null; offline?: boolean },
+  ) => Promise<GateVerifyResult>;
   revokeMember: (orgId: string, memberId: string) => Promise<void>;
+  /** Manager approves a pending join application; pass issues server-side. */
+  approveMember: (orgId: string, memberId: string) => Promise<OrgMember | null>;
+  /** Manager rejects a pending join application. */
+  rejectMember: (orgId: string, memberId: string) => Promise<OrgMember | null>;
+  /**
+   * Create a gate staff/scanner code. The plaintext code is returned by
+   * the server exactly once — show it once, never persist it here.
+   */
+  createStaffCode: (
+    orgId: string,
+    payload: { role: 'scanner'; label: string },
+  ) => Promise<{ code: string; label?: string; role?: string }>;
+  /** Ask nascard to verify this organization (manager auth). */
+  requestOrgVerification: (orgId: string) => Promise<Organization | null>;
+  /** Update org settings, e.g. the join-approval toggle (manager auth). */
+  updateOrgSettings: (
+    orgId: string,
+    settings: { joinApprovalRequired: boolean },
+  ) => Promise<Organization | null>;
+  /** Staff code stored on this gate device for an org (or null). */
+  getStaffCode: (orgId: string) => Promise<string | null>;
+  saveStaffCode: (orgId: string, code: string) => Promise<void>;
+  clearStaffCode: (orgId: string) => Promise<void>;
+  /**
+   * Download + cache the offline gate snapshot (manager auth and/or
+   * staff code). Throws honestly when the server refuses — a stale
+   * cache is never presented as a fresh download.
+   */
+  downloadGateSnapshot: (orgId: string, staffCode?: string | null) => Promise<GateSnapshot>;
+  getCachedGateSnapshot: (orgId: string) => Promise<GateSnapshot | null>;
   bulkExpireOrgMembers: (orgId: string) => Promise<number>;
   bulkRevokeOrgMembers: (orgId: string) => Promise<number>;
   deleteOrg: (orgId: string) => Promise<void>;
@@ -251,13 +344,13 @@ interface OrgContextValue {
       inviteCode: string;
       customFieldsData?: Record<string, string>;
       photoUri?: string | null;
-    },
+    } & JoinConsent,
   ) => Promise<{ authorization_url: string; reference: string; access_code: string }>;
   verifyPaymentAndJoin: (
     orgId: string,
     reference: string,
     memberData: { memberName: string; memberEmail?: string; inviteCode?: string; customFieldsData: Record<string, string>; photoUri?: string | null },
-  ) => Promise<{ card: Card; member: OrgMember; organization: Organization }>;
+  ) => Promise<JoinResult>;
   /**
    * Recover a pass for a member payment that was charged but never
    * verified on this device (app killed, WebView died). Asks the server
@@ -269,7 +362,7 @@ interface OrgContextValue {
     orgId: string,
     reference: string,
     email: string,
-  ) => Promise<{ card: Card; member: OrgMember; organization: Organization }>;
+  ) => Promise<JoinResult>;
   requestWithdrawal: (
     orgId: string,
     payload: { amount: number; bankCode?: string; bankName: string; accountNumber: string; accountName?: string; managerPin?: string },
@@ -575,8 +668,9 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         inviteCode: string;
         customFieldsData: Record<string, string>;
         photoUri?: string | null;
-      },
-    ) => {
+      } & JoinConsent,
+    ): Promise<JoinResult> => {
+      const consent = assertJoinConsent(memberData);
       // The server requires the invite code and a valid member email;
       // an org id alone is not enough to join.
       if (!memberData.inviteCode?.trim()) {
@@ -600,6 +694,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...memberData,
+          ...consent,
           memberEmail: memberData.memberEmail.trim().toLowerCase(),
           inviteCode: memberData.inviteCode.trim(),
           // Local file:// URIs are meaningless server-side; send a
@@ -608,6 +703,19 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         }),
       });
       const json = await readJsonSafe(res);
+      // Approval-required org: the application is pending and NO pass
+      // exists yet. Do not add anything to the wallet.
+      if (res.ok && isPendingJoinResponse(json)) {
+        return {
+          pending: true,
+          card: null,
+          member: json.member ?? null,
+          organization: json.organization,
+          message:
+            json.message ||
+            'Your application was sent. The organization manager must approve it before your pass is issued.',
+        };
+      }
       if (!res.ok || !json?.issuedCard || !json?.member || !json?.organization) {
         throw new Error(
           json?.error ||
@@ -625,7 +733,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       ];
       await saveLocalOrgMembers(orgId, updatedMembers);
 
-      return { card: addedCard, member: json.member, organization: json.organization };
+      return { pending: false, card: addedCard, member: json.member, organization: json.organization };
     },
     [addCard, getLocalOrgMembers, saveLocalOrgMembers],
   );
@@ -651,26 +759,41 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
   }, [saveLocalOrgMembers, managerHeaders]);
 
   const verifyMemberQR = useCallback(
-    async (token: string, orgId?: string) => {
-      // Verification is decided by the server only, and only for a
-      // specific organization with manager authorization — there is no
-      // global verify. The old offline fallbacks accepted name/ID
-      // substrings and unsigned JSON payloads; a forged QR must never
-      // grant access.
+    async (
+      token: string,
+      orgId?: string,
+      options?: { staffCode?: string | null; offline?: boolean },
+    ): Promise<GateVerifyResult> => {
+      // Verification is per-organization with manager authorization or a
+      // staff/scanner code — there is no global verify. Online, the
+      // server decides. Offline, only a signed QR that verifies against
+      // a fresh downloaded gate snapshot (active member, not revoked,
+      // not expired) grants access; see lib/orgGate. Name/ID substrings
+      // and unsigned payloads never grant access.
       if (!orgId) {
         return {
           valid: false,
           reason: 'ORG_REQUIRED',
           message:
-            'Choose the organization first (open the scanner from that organization\'s dashboard). Do not grant access.',
+            'Choose the organization first (open the scanner from that organization\'s dashboard, or enter the organization ID and staff code). Do not grant access.',
         };
       }
+      if (options?.offline) {
+        const snapshot = await getCachedGateSnapshot(orgId);
+        return verifySignedQrOffline(token, snapshot, orgId);
+      }
+      const staffCode =
+        options?.staffCode?.trim() || (await getStaffCode(orgId)) || undefined;
       try {
         const res = await fetchWithTimeout(
           `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/verify`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId) },
+            headers: {
+              'Content-Type': 'application/json',
+              ...managerHeaders(orgId),
+              ...(staffCode ? { 'x-staff-code': staffCode } : {}),
+            },
             body: JSON.stringify({ token }),
           },
         );
@@ -678,6 +801,8 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         if (res.ok && json && typeof json.valid === 'boolean') {
           return json;
         }
+        // A server refusal (bad staff code, revoked, …) is authoritative:
+        // never override it with the offline snapshot.
         return {
           valid: false,
           reason: 'SERVER_ERROR',
@@ -686,12 +811,18 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
             'The server could not verify this pass. Do not grant access; please try again.',
         };
       } catch (err: any) {
+        // Network failure only: fall back to the cached gate snapshot if
+        // one was downloaded for this org. The helper denies anything it
+        // cannot cryptographically verify or that is stale/revoked.
+        const snapshot = await getCachedGateSnapshot(orgId);
+        if (snapshot) {
+          return verifySignedQrOffline(token, snapshot, orgId);
+        }
         return {
           valid: false,
           reason: 'OFFLINE',
           message:
-            err?.message ||
-            'Cannot verify while offline. Do not grant access until the server confirms this pass.',
+            'Cannot verify while offline and no gate snapshot is downloaded for this organization. Do not grant access until the server confirms this pass, or download a snapshot while online.',
         };
       }
     },
@@ -717,6 +848,192 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       await saveLocalOrgMembers(orgId, updated);
     },
     [getLocalOrgMembers, saveLocalOrgMembers, managerHeaders],
+  );
+
+  // Manager decision on a pending join application. Local roster state
+  // only changes after the server confirms — never optimistically.
+  const decideMember = useCallback(
+    async (orgId: string, memberId: string, decision: 'approve' | 'reject'): Promise<OrgMember | null> => {
+      const res = await fetchWithTimeout(
+        `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(memberId)}/${decision}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId) },
+          body: '{}',
+        },
+      );
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(
+          json?.error ||
+            `The server did not ${decision} this member, so their application is unchanged. Please try again.`,
+        );
+      }
+      const member: OrgMember | null = json?.member ?? null;
+      const local = await getLocalOrgMembers(orgId);
+      const nextStatus = decision === 'approve' ? ('active' as const) : ('rejected' as const);
+      await saveLocalOrgMembers(
+        orgId,
+        local.map((m) =>
+          m.id === memberId ? { ...m, ...(member ?? {}), status: member?.status ?? nextStatus } : m,
+        ),
+      );
+      return member;
+    },
+    [getLocalOrgMembers, saveLocalOrgMembers, managerHeaders],
+  );
+
+  const approveMember = useCallback(
+    (orgId: string, memberId: string) => decideMember(orgId, memberId, 'approve'),
+    [decideMember],
+  );
+  const rejectMember = useCallback(
+    (orgId: string, memberId: string) => decideMember(orgId, memberId, 'reject'),
+    [decideMember],
+  );
+
+  const createStaffCode = useCallback(
+    async (
+      orgId: string,
+      payload: { role: 'scanner'; label: string },
+    ): Promise<{ code: string; label?: string; role?: string }> => {
+      const label = payload.label.trim();
+      if (!label) {
+        throw new Error('Give the scanner code a label (e.g. "Front gate") so you can tell codes apart. No code was created.');
+      }
+      const res = await fetchWithTimeout(
+        `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/staff`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId) },
+          body: JSON.stringify({ role: payload.role, label }),
+        },
+      );
+      const json = await readJsonSafe(res);
+      const code =
+        json?.code || json?.staffCode || json?.staff?.code || json?.staffMember?.code || null;
+      if (!res.ok || !code) {
+        throw new Error(
+          json?.error ||
+            'The server did not return a staff code, so no usable code was created. Please try again.',
+        );
+      }
+      // Plaintext code exists only in this return value (shown once in
+      // the UI); it is deliberately not persisted on the manager device.
+      return { code: String(code), label: json?.label || label, role: json?.role || payload.role };
+    },
+    [managerHeaders],
+  );
+
+  const applyServerOrgUpdate = useCallback(
+    async (orgId: string, serverOrg: Organization | null | undefined): Promise<Organization | null> => {
+      if (!serverOrg) return null;
+      const local = managedOrgs.find((o) => o.id === orgId);
+      const merged = mergeServerOrg(local, { ...serverOrg, id: serverOrg.id || orgId });
+      await saveManagedOrgs(
+        local
+          ? managedOrgs.map((o) => (o.id === orgId ? merged : o))
+          : [...managedOrgs, merged],
+      );
+      return merged;
+    },
+    [managedOrgs, saveManagedOrgs],
+  );
+
+  const requestOrgVerification = useCallback(
+    async (orgId: string): Promise<Organization | null> => {
+      const res = await fetchWithTimeout(
+        `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/verification/request`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId) },
+          body: '{}',
+        },
+      );
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(
+          json?.error ||
+            'The verification request could not be sent, so this organization is still unverified. Please try again.',
+        );
+      }
+      if (json?.organization) {
+        return applyServerOrgUpdate(orgId, json.organization);
+      }
+      // Server accepted but returned no org DTO: record only what it
+      // said (status), defaulting to 'pending' for an accepted request.
+      const status = json?.verificationStatus || json?.status || 'pending';
+      const local = managedOrgs.find((o) => o.id === orgId);
+      if (!local) return null;
+      return applyServerOrgUpdate(orgId, { ...local, verificationStatus: status });
+    },
+    [managerHeaders, managedOrgs, applyServerOrgUpdate],
+  );
+
+  const updateOrgSettings = useCallback(
+    async (
+      orgId: string,
+      settings: { joinApprovalRequired: boolean },
+    ): Promise<Organization | null> => {
+      const res = await fetchWithTimeout(
+        `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/settings`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId) },
+          body: JSON.stringify(settings),
+        },
+      );
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(
+          json?.error ||
+            'The setting could not be saved on the server, so it is unchanged. Please try again.',
+        );
+      }
+      if (json?.organization) {
+        return applyServerOrgUpdate(orgId, json.organization);
+      }
+      const local = managedOrgs.find((o) => o.id === orgId);
+      if (!local) return null;
+      return applyServerOrgUpdate(orgId, {
+        ...local,
+        joinApprovalRequired:
+          typeof json?.joinApprovalRequired === 'boolean'
+            ? json.joinApprovalRequired
+            : settings.joinApprovalRequired,
+      });
+    },
+    [managerHeaders, managedOrgs, applyServerOrgUpdate],
+  );
+
+  const downloadGateSnapshot = useCallback(
+    async (orgId: string, staffCode?: string | null): Promise<GateSnapshot> => {
+      const code = staffCode?.trim() || (await getStaffCode(orgId)) || undefined;
+      const res = await fetchWithTimeout(
+        `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/gate-snapshot`,
+        {
+          headers: {
+            ...managerHeaders(orgId),
+            ...(code ? { 'x-staff-code': code } : {}),
+          },
+        },
+      );
+      const json = await readJsonSafe(res);
+      const snapshot: GateSnapshot | null =
+        json?.snapshot && Array.isArray(json.snapshot.members)
+          ? json.snapshot
+          : json && Array.isArray(json.members)
+            ? json
+            : null;
+      if (!res.ok || !snapshot) {
+        throw new Error(
+          json?.error ||
+            'The gate snapshot could not be downloaded, so offline verification still uses any older snapshot on this device. Check manager sign-in or the staff code and try again.',
+        );
+      }
+      return cacheGateSnapshot(orgId, snapshot);
+    },
+    [managerHeaders],
   );
 
   // No server endpoints exist yet for bulk-expire, bulk-revoke, org
@@ -762,8 +1079,12 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       inviteCode: string;
       customFieldsData?: Record<string, string>;
       photoUri?: string | null;
-    },
+    } & JoinConsent,
   ) => {
+    // Consent/minor declaration is captured before any charge, same as
+    // free join — the server stores it with the (possibly pending)
+    // application at initialize time.
+    const consent = assertJoinConsent(options);
     // Member payment initialize requires the invite code and a valid
     // member email, same as join.
     if (!options?.inviteCode?.trim()) {
@@ -784,6 +1105,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         amount,
         memberName: memberName || memberEmail,
         inviteCode: options.inviteCode.trim(),
+        ...consent,
         customFieldsData: options.customFieldsData || {},
         // The paid-join photo bug: the photo must reach the server at
         // initialize time, because verify/recovery may happen on a
@@ -826,7 +1148,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     async (
       data: any,
       fallbackPhotoUri?: string | null,
-    ): Promise<{ card: Card; member: OrgMember; organization: Organization }> => {
+    ): Promise<JoinResult> => {
       const cardPayload = data.issuedCard;
       const card: Card = {
         id: cardPayload.id,
@@ -856,7 +1178,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       } as Card;
 
       await addCard(card);
-      return { card, member: data.member, organization: data.organization };
+      return { pending: false, card, member: data.member, organization: data.organization };
     },
     [addCard],
   );
@@ -872,7 +1194,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       customFieldsData: Record<string, string>;
       photoUri?: string | null;
     },
-  ): Promise<{ card: Card; member: OrgMember; organization: Organization }> => {
+  ): Promise<JoinResult> => {
     const res = await fetchWithTimeout(`${API_BASE_URL}/organizations/${orgId}/payment/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -893,6 +1215,21 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     }
 
     const data = await readJsonSafe(res);
+    // Paid but approval-required: payment is confirmed, the application
+    // is pending, and no pass exists until a manager approves. Keep the
+    // pending-payment reference so Recover My Pass can fetch the pass
+    // after approval — and never tell the member to pay again.
+    if (isPendingJoinResponse(data)) {
+      return {
+        pending: true,
+        card: null,
+        member: data.member ?? null,
+        organization: data.organization,
+        message:
+          data.message ||
+          'Your payment was received and your application is awaiting manager approval. Your pass will be issued once approved — do not pay again.',
+      };
+    }
     if (!data?.issuedCard || !data?.member || !data?.organization) {
       throw new Error(
         `Payment verification did not return a pass. If you were charged, use Recover My Pass or contact support with your payment reference ${reference} — do not pay again.`,
@@ -909,7 +1246,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       orgId: string,
       reference: string,
       email: string,
-    ): Promise<{ card: Card; member: OrgMember; organization: Organization }> => {
+    ): Promise<JoinResult> => {
       const cleanEmail = (email || '').trim().toLowerCase();
       if (!reference?.trim()) {
         throw new Error('Enter your payment reference to recover your pass.');
@@ -926,6 +1263,19 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         },
       );
       const data = await readJsonSafe(res);
+      if (res.ok && isPendingJoinResponse(data)) {
+        // Paid, awaiting manager approval: no pass yet, and the
+        // reference stays saved for recovery after approval.
+        return {
+          pending: true,
+          card: null,
+          member: data.member ?? null,
+          organization: data.organization,
+          message:
+            data.message ||
+            'Your payment was received and your application is awaiting manager approval. Recover your pass here once approved — do not pay again.',
+        };
+      }
       if (!res.ok || !data?.issuedCard || !data?.member || !data?.organization) {
         throw new Error(
           data?.error ||
@@ -976,6 +1326,16 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         rotateInviteCode,
         verifyMemberQR,
         revokeMember,
+        approveMember,
+        rejectMember,
+        createStaffCode,
+        requestOrgVerification,
+        updateOrgSettings,
+        getStaffCode,
+        saveStaffCode,
+        clearStaffCode,
+        downloadGateSnapshot,
+        getCachedGateSnapshot,
         bulkExpireOrgMembers,
         bulkRevokeOrgMembers,
         deleteOrg,

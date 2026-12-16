@@ -12,6 +12,7 @@ import {
   ScrollView,
   Share,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -108,6 +109,12 @@ export default function OrgManagerDashboardScreen() {
     bulkAddOrgMembers,
     resetManagerPin,
     rotateInviteCode,
+    approveMember,
+    rejectMember,
+    revokeMember,
+    createStaffCode,
+    requestOrgVerification,
+    updateOrgSettings,
   } = useOrg();
 
   const [org, setOrg] = useState<Organization | null>(null);
@@ -159,6 +166,15 @@ export default function OrgManagerDashboardScreen() {
   // Claim ownership (signed-in manager links this org to their account;
   // JWT only — the server rejects legacy PIN claims and rotates the PIN)
   const [claimBusy, setClaimBusy] = useState(false);
+  // Pending join approvals / member decisions / org settings / staff codes
+  const [memberDecisionBusyId, setMemberDecisionBusyId] = useState<string | null>(null);
+  const [approvalToggleBusy, setApprovalToggleBusy] = useState(false);
+  const [verificationBusy, setVerificationBusy] = useState(false);
+  const [staffLabel, setStaffLabel] = useState('');
+  const [staffCodeBusy, setStaffCodeBusy] = useState(false);
+  // Plaintext scanner code, shown once after creation and cleared on
+  // dismiss — never persisted on this device.
+  const [newStaffCode, setNewStaffCode] = useState<{ code: string; label: string } | null>(null);
   // Manager-authenticated figures (null until a manager-authorized
   // response loads — public DTO zeros are never shown as balances).
   const [dashboard, setDashboard] = useState<ManagerDashboard | null>(null);
@@ -609,13 +625,162 @@ export default function OrgManagerDashboardScreen() {
     }
   };
 
-  // Individual revoke is kill-switched on the server (dangerous-routes
-  // gate), so it is presented as not available yet — never fake success.
-  const handleRevoke = (_member: OrgMember) => {
+  // Individual revoke: DELETE /organizations/:id/members/:memberId with
+  // manager authorization (OrgContext sends PIN header and/or JWT).
+  // Roster state only changes after the server confirms.
+  const handleRevoke = (member: OrgMember) => {
+    if (!org || memberDecisionBusyId) return;
     Alert.alert(
-      'Not Available Yet',
-      'Revoking a member pass is temporarily disabled on the server for security maintenance, so nothing was changed.',
+      'Revoke Pass?',
+      `Revoke ${member.memberName}'s pass? Their QR code will stop working at check-in immediately.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Revoke Pass',
+          style: 'destructive',
+          onPress: async () => {
+            setMemberDecisionBusyId(member.id);
+            try {
+              await revokeMember(org.id, member.id);
+              setMembers((prev) =>
+                prev.map((m) => (m.id === member.id ? { ...m, status: 'revoked' as const } : m)),
+              );
+              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+              Alert.alert('Pass Revoked', `${member.memberName}'s pass has been revoked and will no longer verify.`);
+            } catch (e: any) {
+              Alert.alert('Revoke Failed', e?.message || 'The server did not revoke this member, so their pass is still active.');
+            } finally {
+              setMemberDecisionBusyId(null);
+            }
+          },
+        },
+      ],
     );
+  };
+
+  const handleMemberDecision = (member: OrgMember, decision: 'approve' | 'reject') => {
+    if (!org || memberDecisionBusyId) return;
+    const run = async () => {
+      setMemberDecisionBusyId(member.id);
+      try {
+        const updated =
+          decision === 'approve'
+            ? await approveMember(org.id, member.id)
+            : await rejectMember(org.id, member.id);
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.id === member.id
+              ? {
+                  ...m,
+                  ...(updated ?? {}),
+                  status: updated?.status ?? (decision === 'approve' ? ('active' as const) : ('rejected' as const)),
+                }
+              : m,
+          ),
+        );
+        await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        Alert.alert(
+          decision === 'approve' ? 'Member Approved' : 'Application Rejected',
+          decision === 'approve'
+            ? `${member.memberName} is now an active member and their pass has been issued.`
+            : `${member.memberName}'s application was rejected. No pass was issued.`,
+        );
+        void loadDashboardData(false);
+      } catch (e: any) {
+        Alert.alert(
+          decision === 'approve' ? 'Approval Failed' : 'Rejection Failed',
+          e?.message || 'The server did not record this decision, so the application is unchanged.',
+        );
+      } finally {
+        setMemberDecisionBusyId(null);
+      }
+    };
+    if (decision === 'reject') {
+      Alert.alert(
+        'Reject Application?',
+        `Reject ${member.memberName}'s application to join ${org.name}? No pass will be issued.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Reject', style: 'destructive', onPress: () => void run() },
+        ],
+      );
+      return;
+    }
+    void run();
+  };
+
+  const handleToggleJoinApproval = async (next: boolean) => {
+    if (!org || approvalToggleBusy) return;
+    setApprovalToggleBusy(true);
+    try {
+      const updated = await updateOrgSettings(org.id, { joinApprovalRequired: next });
+      setOrg((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(updated ?? {}),
+              joinApprovalRequired: updated?.joinApprovalRequired ?? next,
+              managerPin: prev.managerPin,
+              inviteCode: updated?.inviteCode || prev.inviteCode,
+            }
+          : prev,
+      );
+      Alert.alert(
+        next ? 'Approval Required' : 'Approval Off',
+        next
+          ? 'New members (free or paid) will wait for your approval before a pass is issued.'
+          : 'New members will receive their pass immediately after joining or paying.',
+      );
+    } catch (e: any) {
+      Alert.alert('Setting Not Saved', e?.message || 'The setting is unchanged. Please try again.');
+    } finally {
+      setApprovalToggleBusy(false);
+    }
+  };
+
+  const handleRequestVerification = async () => {
+    if (!org || verificationBusy) return;
+    setVerificationBusy(true);
+    try {
+      const updated = await requestOrgVerification(org.id);
+      setOrg((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(updated ?? {}),
+              verificationStatus: updated?.verificationStatus ?? 'pending',
+              managerPin: prev.managerPin,
+              inviteCode: updated?.inviteCode || prev.inviteCode,
+            }
+          : prev,
+      );
+      Alert.alert(
+        'Verification Requested',
+        'Your request was sent. This organization stays shown as unverified until nascard approves it.',
+      );
+    } catch (e: any) {
+      Alert.alert('Request Not Sent', e?.message || 'This organization is still unverified. Please try again.');
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
+
+  const handleCreateStaffCode = async () => {
+    if (!org || staffCodeBusy) return;
+    if (!staffLabel.trim()) {
+      Alert.alert('Label Required', 'Give the scanner code a label, e.g. "Front gate" or "Ama — entrance".');
+      return;
+    }
+    setStaffCodeBusy(true);
+    try {
+      const created = await createStaffCode(org.id, { role: 'scanner', label: staffLabel.trim() });
+      setNewStaffCode({ code: created.code, label: created.label || staffLabel.trim() });
+      setStaffLabel('');
+    } catch (e: any) {
+      Alert.alert('Code Not Created', e?.message || 'No usable staff code was created. Please try again.');
+    } finally {
+      setStaffCodeBusy(false);
+    }
   };
 
   const handleProcessWithdrawal = async () => {
@@ -1142,6 +1307,8 @@ export default function OrgManagerDashboardScreen() {
   const inviteExpired = Boolean(inviteExpiryDate && inviteExpiryDate.getTime() < Date.now());
   const orgCurrency = org.currency || getCurrencyCode(org.country);
   const money = (v: number | null) => (v === null ? '—' : formatAmount(v, orgCurrency));
+  const pendingMembers = members.filter((m) => m.status === 'pending');
+  const isOrgVerified = org.verificationStatus === 'verified';
   const orgRegion = org.withdrawalRegion || getWithdrawalRegion(org.country);
   const hasMomoOption = orgRegion === 'gh';
   const currentProviders = getProvidersForRegion(orgRegion, payoutMethod);
@@ -1547,6 +1714,212 @@ export default function OrgManagerDashboardScreen() {
             </Text>
           </View>
 
+          {/* Gate & membership controls */}
+          <View style={[styles.ledgerCard, { backgroundColor: colors.card, borderColor: colors.border, marginTop: 14 }]}>
+            <View style={styles.ledgerHeader}>
+              <View style={styles.ledgerTitleBox}>
+                <Ionicons name="shield-checkmark-outline" size={20} color={colors.primary} />
+                <Text style={[styles.ledgerTitle, { color: colors.foreground }]}>Gate & Membership Controls</Text>
+              </View>
+              <View style={[styles.feeCutTag, { backgroundColor: isOrgVerified ? '#10B98122' : '#F59E0B22' }]}>
+                <Text style={[styles.feeCutText, { color: isOrgVerified ? '#10B981' : '#F59E0B' }]}>
+                  {isOrgVerified
+                    ? 'VERIFIED'
+                    : org.verificationStatus === 'pending'
+                      ? 'VERIFICATION PENDING'
+                      : 'UNVERIFIED'}
+                </Text>
+              </View>
+            </View>
+
+            <Text style={[styles.activeInfoSub, { color: colors.mutedForeground }]}>
+              {isOrgVerified
+                ? 'This organization is verified — members see a verified badge before joining.'
+                : 'Members see this organization as unverified before joining or paying. Request verification so nascard can check the organization.'}
+            </Text>
+            {!isOrgVerified ? (
+              <TouchableOpacity
+                style={[styles.withdrawActionBtn, { backgroundColor: colors.primary, opacity: verificationBusy || org.verificationStatus === 'pending' ? 0.6 : 1 }]}
+                onPress={handleRequestVerification}
+                disabled={verificationBusy || org.verificationStatus === 'pending'}
+                accessibilityLabel="Request organization verification"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: verificationBusy || org.verificationStatus === 'pending' }}
+              >
+                <Ionicons name="shield-checkmark-outline" size={15} color={colors.primaryForeground} />
+                <Text style={[styles.withdrawActionBtnText, { color: colors.primaryForeground }]}>
+                  {verificationBusy
+                    ? 'Sending Request…'
+                    : org.verificationStatus === 'pending'
+                      ? 'Verification Request Pending'
+                      : 'Request Verification'}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 8 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 14, fontFamily: 'Inter_600SemiBold', color: colors.foreground }}>
+                  Require approval to join
+                </Text>
+                <Text style={[styles.activeInfoSub, { color: colors.mutedForeground, fontSize: 12 }]}>
+                  When on, free and paid joins wait below for your approval before a pass is issued.
+                </Text>
+              </View>
+              <Switch
+                value={Boolean(org.joinApprovalRequired)}
+                onValueChange={handleToggleJoinApproval}
+                disabled={approvalToggleBusy}
+                accessibilityLabel="Require manager approval for new members"
+              />
+            </View>
+
+            <View style={{ gap: 8, marginTop: 8 }}>
+              <Text style={{ fontSize: 14, fontFamily: 'Inter_600SemiBold', color: colors.foreground }}>
+                Gate scanner code
+              </Text>
+              <Text style={[styles.activeInfoSub, { color: colors.mutedForeground, fontSize: 12 }]}>
+                Create a code for gate staff who are not managers. They enter it in the
+                scanner on their device to verify passes and download the offline gate
+                snapshot. The code is shown once — share it only with that staff member.
+              </Text>
+              {newStaffCode ? (
+                <View style={{ backgroundColor: '#10B98118', borderColor: '#10B98140', borderWidth: 1, borderRadius: 12, padding: 12, gap: 6 }}>
+                  <Text style={{ fontSize: 12, fontFamily: 'Inter_700Bold', color: '#10B981' }}>
+                    Scanner code for “{newStaffCode.label}” — shown once
+                  </Text>
+                  <Text selectable style={{ fontSize: 18, fontFamily: 'Inter_700Bold', color: colors.foreground, letterSpacing: 1 }}>
+                    {newStaffCode.code}
+                  </Text>
+                  <Text style={[styles.activeInfoSub, { color: colors.mutedForeground, fontSize: 12 }]}>
+                    Copy or write it down now. It will not be shown again on this device.
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <TouchableOpacity
+                      style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: colors.primary }]}
+                      accessibilityLabel="Copy scanner code"
+                      accessibilityRole="button"
+                      onPress={async () => {
+                        try {
+                          const Clipboard = await import('expo-clipboard');
+                          await Clipboard.setStringAsync(newStaffCode.code);
+                          Alert.alert('Copied', 'Scanner code copied. Share it only with that staff member.');
+                        } catch {
+                          Alert.alert('Copy Failed', 'Copy was not available — write the code down before dismissing it.');
+                        }
+                      }}
+                    >
+                      <Text style={[styles.withdrawActionBtnText, { color: colors.primaryForeground }]}>Copy Code</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }]}
+                      accessibilityLabel="Dismiss scanner code"
+                      accessibilityRole="button"
+                      onPress={() => setNewStaffCode(null)}
+                    >
+                      <Text style={[styles.withdrawActionBtnText, { color: colors.foreground }]}>Done — Hide Code</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <View style={{ flexDirection: 'row', gap: 10 }}>
+                  <TextInput
+                    style={[styles.input, { flex: 1, backgroundColor: colors.background, color: colors.foreground, borderColor: colors.border }]}
+                    placeholder='Label, e.g. "Front gate"'
+                    placeholderTextColor={colors.mutedForeground}
+                    value={staffLabel}
+                    onChangeText={setStaffLabel}
+                    accessibilityLabel="Scanner code label"
+                  />
+                  <TouchableOpacity
+                    style={[styles.withdrawActionBtn, { backgroundColor: colors.primary, opacity: staffCodeBusy ? 0.6 : 1 }]}
+                    onPress={handleCreateStaffCode}
+                    disabled={staffCodeBusy}
+                    accessibilityLabel="Create scanner code"
+                    accessibilityRole="button"
+                  >
+                    <Text style={[styles.withdrawActionBtnText, { color: colors.primaryForeground }]}>
+                      {staffCodeBusy ? 'Creating…' : 'Create Code'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+            </View>
+          </View>
+
+          {/* Pending join approvals */}
+          {pendingMembers.length > 0 ? (
+            <View style={[styles.ledgerCard, { backgroundColor: colors.card, borderColor: '#F59E0B60', marginTop: 14 }]}>
+              <View style={styles.ledgerHeader}>
+                <View style={styles.ledgerTitleBox}>
+                  <Ionicons name="hourglass-outline" size={20} color="#F59E0B" />
+                  <Text style={[styles.ledgerTitle, { color: colors.foreground }]}>
+                    Pending Approvals ({pendingMembers.length})
+                  </Text>
+                </View>
+              </View>
+              <Text style={[styles.activeInfoSub, { color: colors.mutedForeground, fontSize: 12 }]}>
+                These applicants have no pass yet. Approving issues their pass; rejecting
+                closes the application.
+              </Text>
+              {pendingMembers.map((member) => (
+                <View
+                  key={member.id}
+                  style={{
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    borderRadius: 12,
+                    padding: 12,
+                    gap: 6,
+                    backgroundColor: colors.background,
+                  }}
+                >
+                  <Text style={{ fontSize: 15, fontFamily: 'Inter_700Bold', color: colors.foreground }}>
+                    {member.memberName}
+                  </Text>
+                  {member.memberEmail ? (
+                    <Text style={[styles.memberSubText, { color: colors.mutedForeground }]}>{member.memberEmail}</Text>
+                  ) : null}
+                  <Text style={[styles.memberSubText, { color: colors.mutedForeground }]}>
+                    Applied: {new Date(member.joinedAt).toLocaleDateString()}
+                    {member.isMinor ? ' · Under 18' : ''}
+                  </Text>
+                  {member.isMinor ? (
+                    <Text style={[styles.memberSubText, { color: colors.mutedForeground }]}>
+                      Guardian: {member.guardianName || '—'}
+                      {member.guardianContact ? ` · ${member.guardianContact}` : ''}
+                      {member.guardianConsent ? ' · Guardian consent given' : ' · Guardian consent NOT recorded'}
+                    </Text>
+                  ) : null}
+                  <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
+                    <TouchableOpacity
+                      style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: '#10B981', opacity: memberDecisionBusyId === member.id ? 0.6 : 1 }]}
+                      onPress={() => handleMemberDecision(member, 'approve')}
+                      disabled={memberDecisionBusyId !== null}
+                      accessibilityLabel={`Approve ${member.memberName}`}
+                      accessibilityRole="button"
+                    >
+                      <Ionicons name="checkmark" size={15} color="#FFFFFF" />
+                      <Text style={[styles.withdrawActionBtnText, { color: '#FFFFFF' }]}>
+                        {memberDecisionBusyId === member.id ? 'Working…' : 'Approve'}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: colors.card, borderWidth: 1, borderColor: '#EF4444', opacity: memberDecisionBusyId === member.id ? 0.6 : 1 }]}
+                      onPress={() => handleMemberDecision(member, 'reject')}
+                      disabled={memberDecisionBusyId !== null}
+                      accessibilityLabel={`Reject ${member.memberName}`}
+                      accessibilityRole="button"
+                    >
+                      <Ionicons name="close" size={15} color="#EF4444" />
+                      <Text style={[styles.withdrawActionBtnText, { color: '#EF4444' }]}>Reject</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
           {/* Member Roster Section */}
           <View style={styles.rosterHeader}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -1584,8 +1957,8 @@ export default function OrgManagerDashboardScreen() {
           </View>
 
           <Text style={{ color: colors.mutedForeground, fontSize: 12, fontFamily: 'Inter_400Regular', marginBottom: 10 }}>
-            CSV import, bulk expire/revoke and individual revoke are not available yet
-            (disabled on the server for security maintenance).
+            CSV import and bulk expire/revoke are not available yet. Individual revoke
+            works: tap the ban icon on an active member and confirm.
           </Text>
 
           {membersError ? (
@@ -1671,11 +2044,12 @@ export default function OrgManagerDashboardScreen() {
 
                   {member.status === 'active' && (
                     <TouchableOpacity
-                      disabled
-                      accessibilityLabel={`Revoke ${member.memberName}, not available yet`}
+                      onPress={() => handleRevoke(member)}
+                      disabled={memberDecisionBusyId !== null}
+                      accessibilityLabel={`Revoke ${member.memberName}'s pass`}
                       accessibilityRole="button"
-                      accessibilityState={{ disabled: true }}
-                      style={[styles.revokeBtn, { opacity: 0.4 }]}
+                      accessibilityState={{ disabled: memberDecisionBusyId !== null }}
+                      style={[styles.revokeBtn, { opacity: memberDecisionBusyId === member.id ? 0.4 : 1 }]}
                     >
                       <Ionicons name="ban-outline" size={18} color="#EF4444" />
                     </TouchableOpacity>

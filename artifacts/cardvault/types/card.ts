@@ -29,7 +29,8 @@ export interface Card {
   visibleFieldLimit?: number;
   customFields?: Record<string, string>;
   verificationToken?: string;
-  status?: 'active' | 'revoked' | 'expired';
+  memberId?: string;
+  status?: 'active' | 'revoked' | 'expired' | 'pending' | 'rejected';
   createdAt: string;
   updatedAt: string;
 }
@@ -101,6 +102,13 @@ export interface Organization {
   country?: string;        // ISO 3166-1 alpha-2, e.g. 'GH', 'NG', 'US', 'GB'
   currency?: string;       // ISO 4217, e.g. 'GHS', 'NGN', 'USD', 'GBP'
   withdrawalRegion?: 'gh' | 'ng' | 'manual';
+  // Server verification of the organization itself. Anything other than
+  // 'verified' must be shown to members as not verified — an org can be
+  // created by anyone, so absence of this field is NOT a trust signal.
+  verificationStatus?: 'unverified' | 'pending' | 'verified' | 'rejected' | (string & {});
+  // When true, joining (free or paid) only creates a pending application;
+  // a manager must approve before a pass is issued.
+  joinApprovalRequired?: boolean;
 }
 
 export interface OrgMember {
@@ -111,7 +119,15 @@ export interface OrgMember {
   customFieldsData: Record<string, string>;
   photoUri?: string | null;
   cardId?: string;
-  status: 'active' | 'expired' | 'revoked';
+  status: 'active' | 'expired' | 'revoked' | 'pending' | 'rejected';
+  // Consent / minor declarations captured at join (manager DTO only).
+  consentAccepted?: boolean;
+  consentAcceptedAt?: string;
+  isMinor?: boolean;
+  guardianName?: string;
+  guardianContact?: string;
+  guardianConsent?: boolean;
+  revokedAt?: string | null;
   // Server-issued only; manager roster DTOs/exports must not carry it.
   verificationToken?: string;
   joinedAt: string;
