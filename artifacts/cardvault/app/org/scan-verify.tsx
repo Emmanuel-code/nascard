@@ -3,7 +3,7 @@ import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated,
@@ -35,7 +35,13 @@ export default function StaffScannerScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { verifyMemberQR } = useOrg();
+  const { orgId: orgIdParam } = useLocalSearchParams<{ orgId?: string }>();
+  const { verifyMemberQR, managedOrgs } = useOrg();
+  // Verification is per-organization with manager authorization; there is
+  // no global verify. Manage passes orgId; opened without one, the staff
+  // member picks an organization this device manages.
+  const [selectedOrgId, setSelectedOrgId] = useState<string | undefined>(orgIdParam || undefined);
+  const selectedOrg = managedOrgs.find((o) => o.id === selectedOrgId);
 
   const [permission, requestPermission] = useCameraPermissions();
   const [scanned, setScanned] = useState(false);
@@ -87,9 +93,17 @@ export default function StaffScannerScreen() {
     // decoded or accepted offline on this device: no connection or no
     // server confirmation means no access.
     if (!token) return;
+    if (!selectedOrgId) {
+      setVerificationResult({
+        valid: false,
+        reason: 'ORG_REQUIRED',
+        message: 'Choose the organization first. Do not grant access.',
+      });
+      return;
+    }
     setIsVerifying(true);
     try {
-      const res = await verifyMemberQR(token);
+      const res = await verifyMemberQR(token, selectedOrgId);
       setVerificationResult(res);
       await Haptics.notificationAsync(
         res?.valid ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Error
@@ -173,7 +187,7 @@ export default function StaffScannerScreen() {
             <Ionicons name="shield-checkmark" size={13} color="#38BDF8" />
             <Text style={styles.headerBadgeText}>STAFF CHECK-IN</Text>
           </View>
-          <Text style={styles.headerTitle}>Gate Scanner</Text>
+          <Text style={styles.headerTitle}>{selectedOrg ? `${selectedOrg.name} Scanner` : 'Gate Scanner'}</Text>
         </View>
         <View style={{ width: 34 }} />
       </View>
@@ -207,6 +221,38 @@ export default function StaffScannerScreen() {
             <Ionicons name="camera" size={18} color="#000000" />
             <Text style={styles.permBtnText}>Allow Camera Access</Text>
           </TouchableOpacity>
+        ) : null}
+        {!orgIdParam && managedOrgs.length > 0 ? (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+            {managedOrgs.map((o) => (
+              <TouchableOpacity
+                key={o.id}
+                onPress={() => setSelectedOrgId(o.id)}
+                accessibilityLabel={`Verify passes for ${o.name}`}
+                accessibilityRole="button"
+                accessibilityState={{ selected: selectedOrgId === o.id }}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 9,
+                  borderRadius: 20,
+                  backgroundColor: selectedOrgId === o.id ? '#38BDF8' : 'rgba(15,23,42,0.9)',
+                  borderWidth: 1,
+                  borderColor: '#1E3A5F',
+                }}
+              >
+                <Text style={{ color: selectedOrgId === o.id ? '#0F172A' : '#FFFFFF', fontSize: 13, fontFamily: 'Inter_700Bold' }}>
+                  {o.name}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        ) : null}
+        {!selectedOrgId ? (
+          <Text style={{ color: '#FCA5A5', fontSize: 13, fontFamily: 'Inter_600SemiBold', textAlign: 'center' }}>
+            {managedOrgs.length === 0
+              ? 'Open the scanner from an organization dashboard you manage — passes are verified per organization.'
+              : 'Choose the organization above before scanning.'}
+          </Text>
         ) : null}
         <View style={styles.manualRow}>
           <TextInput

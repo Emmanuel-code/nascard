@@ -79,7 +79,9 @@ export interface Organization {
   idGenerationMode?: 'member_provided' | 'auto_generated';
   memberLimit: number;
   activeMemberCount: number;
-  inviteCode: string;
+  // Only present on manager/creator DTOs and when fetched by invite code;
+  // the public org DTO omits it.
+  inviteCode?: string;
   createdAt: string;
   managerPin?: string;
   totalGrossRevenue?: number;
@@ -108,7 +110,8 @@ export interface OrgMember {
   photoUri?: string | null;
   cardId?: string;
   status: 'active' | 'expired' | 'revoked';
-  verificationToken: string;
+  // Server-issued only; manager roster DTOs/exports must not carry it.
+  verificationToken?: string;
   joinedAt: string;
   expiresAt?: string;
 }

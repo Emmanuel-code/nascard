@@ -323,7 +323,7 @@ export function SecurityQRModal({ card, visible, onClose }: SecurityQRModalProps
                   <Text style={[styles.infoText, { color: colors.mutedForeground }]}>
                     {status === 'loading'
                       ? 'Waiting for a signed QR from the server. Until it arrives this QR is unsigned and not verified.'
-                      : 'This is a static unsigned QR. It is not verified and does not prove membership.'}
+                      : 'This is a static unsigned QR. It is not verified, does not prove membership, and gate scanners will reject it. Reconnect and reopen to get a signed QR.'}
                   </Text>
                 </View>
                 <View style={styles.infoRow}>

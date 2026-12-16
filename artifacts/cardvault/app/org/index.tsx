@@ -54,7 +54,9 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
       const org = await getOrgDetails(code);
       if (org) {
         setInviteCodeInput('');
-        router.push(`/org/join/${org.id}` as any);
+        // Keep the invite code in the route (not the org id): joining
+        // requires the code, and fetching by invite echoes it back.
+        router.push(`/org/join/${encodeURIComponent(org.inviteCode || code)}` as any);
       } else {
         setJoinError('Organization not found. Check the invite code from your organization and try again.');
       }
@@ -337,7 +339,7 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
                           <Ionicons name="people" size={13} color={colors.primary} /> {org.activeMemberCount || 0} Members
                         </Text>
                         <Text style={[styles.orgCodeText, { color: colors.mutedForeground }]}>
-                          Code: <Text style={{ fontFamily: 'Inter_700Bold', color: colors.foreground }}>{org.inviteCode}</Text>
+                          Code: <Text style={{ fontFamily: 'Inter_700Bold', color: colors.foreground }}>{org.inviteCode || '—'}</Text>
                         </Text>
                       </View>
                     </View>

@@ -4,12 +4,21 @@ import crypto from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabase";
 import {
+  inviteAcceptable,
+  normalizeOrgName,
+  TIER_RANK,
+  validateMemberForm,
+} from "../lib/orgSecurity";
+
+export { normalizeOrgName };
+import {
   authenticateSupabaseJwt,
   constantTimeEqual,
   createRateLimiter,
   hashManagerPin,
   isWeakPin,
   requireDangerousRoutesEnabled,
+  requireWithdrawalsEnabled,
   requireManagerPin,
   verifyManagerPinAgainstStored,
 } from "../middlewares/auth";
@@ -43,8 +52,8 @@ import {
  *   still apply, unless PAYMENTS_LEDGER_REQUIRED=true (then fail 503).
  * - Org tier expiry (tier_expires_at; expired paid tier reads/enforces
  *   as starter). Legacy paid rows with no expiry are grandfathered.
- * - Signed 60s rolling QR (nq1.*) with static-token dual-accept until
- *   STATIC_QR_REVOKED=true.
+ * - Signed 60s rolling QR (nq1.*); static tokens rejected unless
+ *   STATIC_QR_ACCEPTED=true is set deliberately.
  * - Expiring, revocable share links (hashed tokens, whitelisted payload).
  * - Manager PIN reset via email OTP (Resend; honest 503 if unconfigured).
  */
@@ -99,6 +108,7 @@ export interface Organization {
   memberLimit: number;
   activeMemberCount: number;
   inviteCode: string;
+  inviteExpiresAt?: string | null;
   createdAt: string;
   totalGrossRevenue?: number;
   platformFeeCollected?: number;
@@ -181,7 +191,11 @@ function normalizeEmail(value: unknown): string {
   return cappedString(value, 254).toLowerCase();
 }
 
-/** Amounts that move money must be positive integer pesewas. */
+function inviteFromRequest(req: Request, body: Record<string, unknown>): unknown {
+  const header = req.headers["x-invite-code"];
+  return body["inviteCode"] ?? (typeof header === "string" ? header : undefined);
+}
+
 function isPositiveIntPesewas(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
@@ -315,6 +329,7 @@ function mapOrgFromDB(row: any): Organization {
     memberLimit: finiteNumber(row.member_limit) || TIER_MEMBER_LIMITS.starter,
     activeMemberCount: finiteNumber(row.active_member_count),
     inviteCode: row.invite_code,
+    inviteExpiresAt: row.invite_expires_at ?? null,
     createdAt: row.created_at,
     totalGrossRevenue: finiteNumber(row.total_gross_revenue),
     platformFeeCollected: finiteNumber(row.platform_fee_collected),
@@ -355,6 +370,8 @@ function mapOrgToDB(org: Organization): any {
     member_limit: org.memberLimit,
     active_member_count: org.activeMemberCount,
     invite_code: org.inviteCode,
+    invite_expires_at: org.inviteExpiresAt ?? undefined,
+    name_normalized: normalizeOrgName(org.name),
     created_at: org.createdAt,
     total_gross_revenue: org.totalGrossRevenue,
     platform_fee_collected: org.platformFeeCollected,
@@ -458,7 +475,6 @@ function publicOrgDTO(org: Organization) {
     idGenerationMode: org.idGenerationMode,
     memberLimit: effectiveMemberLimit(org),
     activeMemberCount: org.activeMemberCount,
-    inviteCode: org.inviteCode,
     createdAt: org.createdAt,
   };
 }
@@ -471,6 +487,8 @@ function publicOrgDTO(org: Organization) {
 function managerOrgDTO(org: Organization) {
   return {
     ...publicOrgDTO(org),
+    inviteCode: org.inviteCode,
+    inviteExpiresAt: org.inviteExpiresAt ?? null,
     managerName: org.managerName,
     managerEmail: org.managerEmail,
     ownershipClaimed: Boolean(org.managerUserId),
@@ -500,13 +518,15 @@ function rosterMemberDTO(member: OrgMember) {
 
 /** Gate-scanner view: no token, no payment ref, no member email. */
 function verifyMemberDTO(member: OrgMember) {
-  const {
-    verificationToken: _token,
-    paystackReference: _ref,
-    memberEmail: _email,
-    ...rest
-  } = member;
-  return rest;
+  return {
+    id: member.id,
+    orgId: member.orgId,
+    memberName: member.memberName,
+    cardId: member.cardId,
+    status: member.status,
+    joinedAt: member.joinedAt,
+    expiresAt: member.expiresAt,
+  };
 }
 
 // ─── Shared DB helpers ────────────────────────────────────────────────────────
@@ -545,7 +565,7 @@ async function countActiveMembers(orgId: string): Promise<number> {
     .select("id", { count: "exact", head: true })
     .eq("org_id", orgId)
     .eq("status", "active");
-  if (error || count === null) return 0;
+  if (error || count === null) throw new Error("member count unavailable");
   return count;
 }
 
@@ -840,7 +860,7 @@ async function claimPaymentReference(input: {
     currency: "GHS",
     email: input.email,
     org_id: input.orgId ?? null,
-    status: "successful",
+    status: "claimed",
     metadata: input.metadata ?? {},
   });
   if (!error) return "recorded";
@@ -883,6 +903,18 @@ async function claimPaymentReference(input: {
 
 /** Map a claim outcome to a GrantResult rejection, or null to proceed. */
 function paymentClaimRejection(claim: PaymentClaim): GrantResult | null {
+  if (claim === "duplicate-same") {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        valid: false,
+        isPro: false,
+        code: "PAYMENT_PROCESSING",
+        error: "This payment is already being activated. Wait a few seconds and verify again — do not pay again.",
+      },
+    };
+  }
   if (claim === "duplicate-different") {
     return {
       ok: false,
@@ -913,7 +945,6 @@ type GrantResult =
 function proSubscriptionDTO(row: any) {
   return {
     email: row.email,
-    reference: row.reference,
     amount: finiteNumber(row.amount),
     billing_cycle: row.billing_cycle,
     status: row.status,
@@ -1021,6 +1052,7 @@ async function grantProSubscription(
       body: { valid: false, isPro: false, error: "Payment verified but activation failed. Please contact support with your reference." },
     };
   }
+  await db.from("payments").update({ status: "successful" }).eq("paystack_reference", reference);
   return {
     ok: true,
     status: 200,
@@ -1089,6 +1121,14 @@ async function grantOrgTier(
   );
   if (claimRejection) return claimRejection;
 
+  const currentTier = effectiveTier(org);
+  if (TIER_RANK[tier] < TIER_RANK[currentTier]) {
+    return {
+      ok: false,
+      status: 409,
+      body: { valid: false, error: "This payment would downgrade the organization and was not applied. Contact support about this payment — do not pay again." },
+    };
+  }
   const ledgerEntry: OrganizationPayoutRecord = {
     id: randomId("orgplan"),
     amount: amountPesewas / 100,
@@ -1107,7 +1147,9 @@ async function grantOrgTier(
     org.tier === tier && Number.isFinite(currentExpiryMs) && currentExpiryMs > Date.now()
       ? currentExpiryMs
       : Date.now();
-  const tierExpiresAt = new Date(baseMs + durationMs).toISOString();
+  const tierExpiresAt = new Date(
+    Math.max(baseMs + durationMs, Number.isFinite(currentExpiryMs) ? currentExpiryMs : 0),
+  ).toISOString();
 
   const tierUpdate = {
     tier,
@@ -1136,6 +1178,7 @@ async function grantOrgTier(
     };
   }
 
+  await db.from("payments").update({ status: "successful" }).eq("paystack_reference", reference);
   const fresh = (await fetchOrgById(org.id)) ?? {
     ...org,
     tier,
@@ -1189,7 +1232,26 @@ async function processSuccessfulMemberPayment(
     return { ok: false, status: 409, error: "This payment reference has already been used." };
   }
 
-  const activeCount = await countActiveMembers(org.id);
+  // One active/revoked pass per email per org: a second payment must not
+  // mint a second token (refund path is support/webhook, not re-grant).
+  const { data: identityRows, error: identityError } = await db
+    .from("org_members")
+    .select("id, status, member_email")
+    .eq("org_id", org.id)
+    .in("status", ["active", "revoked"]);
+  if (identityError) {
+    return { ok: false, status: 503, error: "Membership check unavailable. Please verify again shortly — do not pay again." };
+  }
+  if ((identityRows ?? []).some((r: any) => normalizeEmail(r.member_email) === memberEmail)) {
+    return { ok: false, status: 409, error: "This email already has a pass for this organization, so no second pass was issued. Contact the organization about this payment." };
+  }
+
+  let activeCount: number;
+  try {
+    activeCount = await countActiveMembers(org.id);
+  } catch {
+    return { ok: false, status: 503, error: "Membership check unavailable. Please verify again shortly — do not pay again." };
+  }
   if (activeCount >= effectiveMemberLimit(org)) {
     return {
       ok: false,
@@ -1208,6 +1270,26 @@ async function processSuccessfulMemberPayment(
   });
   if (claim === "duplicate-different") {
     return { ok: false, status: 409, error: "This payment reference has already been used." };
+  }
+  if (claim === "duplicate-same") {
+    // Webhook/verify race: the claim owner grants. Re-read briefly; if the
+    // pass appears return it, otherwise ask the client to retry verify.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await new Promise((r) => setTimeout(r, 700));
+      const { data: row } = await db
+        .from("org_members")
+        .select("*")
+        .eq("paystack_reference", reference)
+        .maybeSingle();
+      if (row) {
+        const existing = mapMemberFromDB(row);
+        if (existing.orgId === org.id && normalizeEmail(existing.memberEmail) === memberEmail) {
+          return { ok: true, member: existing, issuedCard: { id: existing.cardId, ...issueCard(org, existing) }, alreadyIssued: true };
+        }
+        return { ok: false, status: 409, error: "This payment reference has already been used." };
+      }
+    }
+    return { ok: false, status: 409, error: "This payment is already being activated. Wait a few seconds and verify again — do not pay again." };
   }
   if (claim === "unavailable" && paymentsLedgerRequired()) {
     return {
@@ -1235,30 +1317,35 @@ async function processSuccessfulMemberPayment(
 
   const { error: insertError } = await db.from("org_members").insert(mapMemberToDB(member));
   if (insertError) {
+    if (insertError.code === "23505") {
+      const { data: row } = await db.from("org_members").select("*").eq("paystack_reference", reference).maybeSingle();
+      if (row) {
+        const existing = mapMemberFromDB(row);
+        if (existing.orgId === org.id && normalizeEmail(existing.memberEmail) === memberEmail) {
+          return { ok: true, member: existing, issuedCard: { id: existing.cardId, ...issueCard(org, existing) }, alreadyIssued: true };
+        }
+      }
+      return { ok: false, status: 409, error: "This email already has a pass for this organization, so no second pass was issued." };
+    }
     return { ok: false, status: 500, error: "Payment verified but pass issuance failed. Please contact support with your reference." };
   }
 
-  // Best-effort ledger back-link (no-op pre-migration).
   await db
     .from("payments")
-    .update({ member_id: member.id })
+    .update({ member_id: member.id, status: "successful" })
     .eq("paystack_reference", reference);
 
   const gross = amountPesewas / 100;
   const platformFee = Math.round(gross * 0.03 * 100) / 100;
-  const fresh = (await fetchOrgById(org.id)) ?? org;
-  const { error: orgUpdateError } = await db
-    .from("organizations")
-    .update({
-      total_gross_revenue: (fresh.totalGrossRevenue ?? 0) + gross,
-      platform_fee_collected: (fresh.platformFeeCollected ?? 0) + platformFee,
-      net_balance: (fresh.netBalance ?? 0) + (gross - platformFee),
-      active_member_count: activeCount + 1,
-    })
-    .eq("id", org.id);
+  // Atomic increment RPC (migration 20261216). No read-modify-write.
+  const { error: orgUpdateError } = await db.rpc("credit_org_member_payment", {
+    p_org_id: org.id,
+    p_gross: gross,
+    p_fee: platformFee,
+  });
   if (orgUpdateError) {
-    // Member pass exists; balance bookkeeping needs manual reconciliation.
-    console.error(`[ORG] Balance update failed after member payment for org ${org.id}`);
+    console.error(`[ORG] Atomic balance credit failed after member payment for org ${org.id}; reconciliation required`);
+    await db.from("payments").update({ status: "successful", metadata: { reconciliation_required: true } }).eq("paystack_reference", reference);
   }
 
   return {
@@ -1317,11 +1404,28 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       res.status(400).json({ error: "A valid manager email address is required." });
       return;
     }
+    const creator = await authenticateSupabaseJwt(req);
+    if (!creator) {
+      res.status(401).json({
+        error: "Sign in first: creating an organization requires a signed-in manager account.",
+        code: "MANAGER_JWT_REQUIRED",
+      });
+      return;
+    }
+    if (normalizeEmail(creator.email) !== managerEmail) {
+      res.status(403).json({
+        error: "Manager email must match your signed-in account email.",
+        code: "MANAGER_EMAIL_MISMATCH",
+      });
+      return;
+    }
 
     const categories = new Set(["gym", "school", "club", "corporate", "community"]);
-    const category = categories.has(String(body["category"]))
-      ? (body["category"] as Organization["category"])
-      : "gym";
+    if (!categories.has(String(body["category"]))) {
+      res.status(400).json({ error: "Choose a valid organization category." });
+      return;
+    }
+    const category = body["category"] as Organization["category"];
     const badgeStyles = new Set(["holographic", "gold", "minimal", "modern"]);
     const badgeStyle = badgeStyles.has(String(body["badgeStyle"]))
       ? (body["badgeStyle"] as Organization["badgeStyle"])
@@ -1352,9 +1456,9 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
     let managerPin: string;
     let generatedPin: string | undefined;
     if (suppliedPin) {
-      if (!/^\d{4,8}$/.test(suppliedPin) || isWeakPin(suppliedPin)) {
+      if (!/^\d{6,8}$/.test(suppliedPin) || isWeakPin(suppliedPin)) {
         res.status(400).json({
-          error: "Manager PIN must be 4-8 digits and not a default/weak PIN like 1234.",
+          error: "Manager PIN must be 6-8 digits and not a default/weak PIN.",
         });
         return;
       }
@@ -1364,10 +1468,13 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       generatedPin = managerPin;
     }
 
-    const normName = name.toLowerCase();
-    const { data: existingOrgs } = await db.from("organizations").select("id, name");
+    const normName = normalizeOrgName(name);
+    const { data: existingOrgs, error: existingError } = await db
+      .from("organizations")
+      .select("id, name");
+    if (existingError) throw existingError;
     const existing = (existingOrgs ?? []).find(
-      (o: any) => String(o.name).trim().toLowerCase() === normName,
+      (o: any) => normalizeOrgName(String(o.name)) === normName,
     );
     if (existing) {
       res.status(409).json({
@@ -1395,6 +1502,7 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       location: cappedString(body["location"], 200),
       managerName: cappedString(body["managerName"], 120) || "Admin",
       managerEmail,
+      managerUserId: creator.id,
       managerPin: hashManagerPin(managerPin),
       primaryColor: isHexColor(body["primaryColor"]) ? (body["primaryColor"] as string) : "#0F172A",
       secondaryColor: isHexColor(body["secondaryColor"]) ? (body["secondaryColor"] as string) : "#1E293B",
@@ -1415,6 +1523,7 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       memberLimit: TIER_MEMBER_LIMITS.starter,
       activeMemberCount: 0,
       inviteCode,
+      inviteExpiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
       createdAt: new Date().toISOString(),
       totalGrossRevenue: 0,
       platformFeeCollected: 0,
@@ -1431,8 +1540,7 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
     // creating app can store it; a client-supplied PIN is never echoed.
     res.status(201).json({
       organization: {
-        ...publicOrgDTO(newOrg),
-        managerEmail,
+        ...managerOrgDTO(newOrg),
         ...(generatedPin ? { managerPin: generatedPin } : {}),
       },
     });
@@ -1442,18 +1550,25 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
   }
 });
 
-// List organizations (public DTOs only — no PINs, emails, bank, balances).
-router.get("/organizations", async (_req: Request, res: Response) => {
+// List only organizations owned by the signed-in manager. There is no
+// public org directory: it leaked every org id + invite code.
+router.get("/organizations", async (req: Request, res: Response) => {
+  const user = await authenticateSupabaseJwt(req);
+  if (!user) {
+    res.status(401).json({ error: "Sign in required.", code: "MANAGER_JWT_REQUIRED" });
+    return;
+  }
   const { data, error } = await db
     .from("organizations")
     .select("*")
+    .eq("manager_user_id", user.id)
     .order("created_at", { ascending: false })
-    .limit(500);
+    .limit(100);
   if (error) {
     res.status(500).json({ error: "Failed to fetch organizations" });
     return;
   }
-  res.json({ organizations: (data ?? []).map((row: any) => publicOrgDTO(mapOrgFromDB(row))) });
+  res.json({ organizations: (data ?? []).map((row: any) => managerOrgDTO(mapOrgFromDB(row))) });
 });
 
 // Get organization by ID or invite code (public DTO only).
@@ -1468,7 +1583,16 @@ router.get("/organizations/:id", async (req: Request, res: Response) => {
     res.status(404).json({ error: "Organization not found" });
     return;
   }
-  res.json({ organization: publicOrgDTO(org) });
+  const presentedInvite =
+    query.toUpperCase() === (org.inviteCode || "").toUpperCase();
+  res.json({
+    organization: {
+      ...publicOrgDTO(org),
+      ...(presentedInvite
+        ? { inviteCode: org.inviteCode, inviteExpiresAt: org.inviteExpiresAt ?? null }
+        : {}),
+    },
+  });
 });
 
 // Web invite landing page. All org/user values are escaped; colors are
@@ -1481,7 +1605,11 @@ router.get("/join/:id", async (req: Request, res: Response) => {
   const orgCategory = escapeHtml(org ? org.category.toUpperCase() : "OFFICIAL PASS");
   const primaryColor =
     org && isHexColor(org.primaryColor) ? org.primaryColor : "#3B82F6";
-  const inviteCode = escapeHtml(org?.inviteCode || query);
+  const inviteCode = escapeHtml(
+    org && query.toUpperCase() === (org.inviteCode || "").toUpperCase()
+      ? org.inviteCode
+      : "Ask your organization for its invite code",
+  );
   const safeQueryUrl = encodeURIComponent(query);
 
   const html = `<!DOCTYPE html>
@@ -1666,6 +1794,31 @@ router.post("/paystack/org-checkout", checkoutRateLimit, async (req: Request, re
       res.status(404).json({ error: "Organization not found." });
       return;
     }
+    if (email !== normalizeEmail(org.managerEmail)) {
+      res.status(403).json({ error: "Checkout email must be the organization manager email." });
+      return;
+    }
+    const checkoutUser = await authenticateSupabaseJwt(req);
+    const pinHeader = req.headers["x-manager-pin"];
+    const pin = typeof pinHeader === "string" ? pinHeader.trim() : "";
+    const jwtOwner = Boolean(checkoutUser && org.managerUserId && checkoutUser.id === org.managerUserId);
+    const pinOk =
+      !org.managerUserId &&
+      pin.length >= 6 &&
+      !isWeakPin(pin) &&
+      (org.managerPin ?? "").startsWith("pbkdf2$") &&
+      verifyManagerPinAgainstStored(pin, org.managerPin);
+    if (!jwtOwner && !pinOk) {
+      res.status(403).json({
+        error: "Manager sign-in or manager PIN required for organization checkout.",
+        code: "MANAGER_AUTH_REQUIRED",
+      });
+      return;
+    }
+    if (TIER_RANK[tier] < TIER_RANK[effectiveTier(org)]) {
+      res.status(409).json({ error: "That plan would downgrade this organization. No checkout was started." });
+      return;
+    }
 
     // Client-sent amount is ignored; catalog price only.
     const amountPesewas = ORG_PRICE_PESEWAS[tier][billingCycle];
@@ -1726,8 +1879,14 @@ router.post(
         return;
       }
 
-      // No reference = status/restore check only. Expiry is enforced.
+      // No reference = status/restore check only, for the signed-in owner
+      // of that email. Knowing an email must not reveal/activate Pro.
       if (!reference) {
+        const user = await authenticateSupabaseJwt(req);
+        if (!user || normalizeEmail(user.email) !== email) {
+          res.status(403).json({ valid: false, isPro: false, error: "Sign in with this email to restore Pro." });
+          return;
+        }
         const { data: record } = await db
           .from("pro_subscriptions")
           .select("*")
@@ -1808,6 +1967,11 @@ router.get("/pro/check-status", async (req: Request, res: Response) => {
     res.status(400).json({ isPro: false, error: "Email parameter is required." });
     return;
   }
+  const user = await authenticateSupabaseJwt(req);
+  if (!user || normalizeEmail(user.email) !== email) {
+    res.status(403).json({ isPro: false, error: "Sign in with this email to check Pro status." });
+    return;
+  }
   const { data: record } = await db
     .from("pro_subscriptions")
     .select("*")
@@ -1851,16 +2015,52 @@ router.post(
         res.status(400).json({ error: "Organization membership fee is invalid." });
         return;
       }
-      if ((await countActiveMembers(org.id)) >= effectiveMemberLimit(org)) {
-        res.status(409).json({ error: "This organization has reached its member limit." });
+      const body = isRecord(req.body) ? req.body : {};
+      if (!inviteAcceptable(org, inviteFromRequest(req, body))) {
+        res.status(403).json({
+          error: "A valid, unexpired invite code from this organization is required to join.",
+          code: "INVITE_REQUIRED",
+        });
         return;
       }
-
-      const body = isRecord(req.body) ? req.body : {};
       const email = normalizeEmail(body["email"]);
       const memberName = cappedString(body["memberName"], 120) || email;
       if (!isValidEmail(email)) {
         res.status(400).json({ error: "A valid member email is required for payment." });
+        return;
+      }
+      const formError = validateMemberForm(
+        org,
+        sanitizeCustomFieldsData(body["customFieldsData"]),
+        sanitizePhotoUri(body["photoUri"]),
+      );
+      if (formError) {
+        res.status(400).json({ error: formError });
+        return;
+      }
+      const { data: dupRows, error: dupError } = await db
+        .from("org_members")
+        .select("id, status, member_email, member_name")
+        .eq("org_id", org.id)
+        .in("status", ["active", "revoked"]);
+      if (dupError) {
+        res.status(503).json({ error: "Membership check unavailable. Please try again shortly." });
+        return;
+      }
+      if ((dupRows ?? []).some((r: any) =>
+        normalizeEmail(r.member_email) === email ||
+        String(r.member_name).trim().toLowerCase() === memberName.toLowerCase())) {
+        res.status(409).json({
+          error: "A member with this name or email already exists in this organization. Contact the organization — do not pay again.",
+          code: "DUPLICATE_MEMBER",
+        });
+        return;
+      }
+      let activeCount: number;
+      try { activeCount = await countActiveMembers(org.id); }
+      catch { res.status(503).json({ error: "Membership check unavailable. Please try again shortly." }); return; }
+      if (activeCount >= effectiveMemberLimit(org)) {
+        res.status(409).json({ error: "This organization has reached its member limit." });
         return;
       }
 
@@ -2002,6 +2202,10 @@ router.post(
 
       const metadata = txMetadata(tx);
       const metadataEmail = normalizeEmail(metadata["admin_email"]);
+      if (metadataEmail !== normalizeEmail(org.managerEmail)) {
+        res.status(403).json({ valid: false, error: "This payment was not made by the organization manager." });
+        return;
+      }
       const expectedAmount = ORG_PRICE_PESEWAS[tier][billingCycle];
       const bindingError =
         metadata["type"] !== "org_plan_upgrade"
@@ -2061,7 +2265,77 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
 
   try {
     const event = isRecord(req.body) ? req.body : {};
-    if (event["event"] !== "charge.success") {
+    const eventName = cappedString(event["event"], 80);
+    const eventData = isRecord(event["data"]) ? event["data"] : {};
+
+    // Refunds / disputes: revoke the grant and claw back org credit.
+    if (
+      eventName.startsWith("refund.") ||
+      eventName.startsWith("charge.dispute") ||
+      eventName === "charge.refunded"
+    ) {
+      const txRef = cappedString(
+        (eventData["transaction"] as any)?.reference ?? eventData["reference"],
+        200,
+      );
+      if (txRef && eventName !== "refund.failed") {
+        const disputed = eventName.startsWith("charge.dispute");
+        await db.from("payments").update({ status: disputed ? "disputed" : "refunded" }).eq("paystack_reference", txRef);
+        const { data: memberRow } = await db.from("org_members").select("*").eq("paystack_reference", txRef).maybeSingle();
+        if (memberRow) {
+          await db.from("org_members").update({ status: "revoked" }).eq("id", memberRow.id);
+          const org = await fetchOrgById(memberRow.org_id);
+          if (org) {
+            const gross = org.membershipFee;
+            const fee = Math.round(gross * 0.03 * 100) / 100;
+            await db.rpc("clawback_org_member_payment", { p_org_id: org.id, p_gross: gross, p_fee: fee });
+            await recountActiveMembers(org.id).catch(() => {});
+          }
+        }
+        await db.from("pro_subscriptions").update({ status: disputed ? "disputed" : "refunded" }).eq("reference", txRef);
+        const { data: orgRows } = await db.from("organizations").select("id, payout_history");
+        for (const row of orgRows ?? []) {
+          const history = Array.isArray(row.payout_history) ? row.payout_history : [];
+          if (history.some((e: any) => e?.bankName === ORG_PLAN_LEDGER_BANK_NAME && e?.reference === txRef)) {
+            await db.from("organizations").update({ tier: "starter", member_limit: TIER_MEMBER_LIMITS.starter, tier_expires_at: null }).eq("id", row.id);
+          }
+        }
+      }
+      res.sendStatus(200);
+      return;
+    }
+
+    // Transfer settlement: pending payout becomes completed, or failed/
+    // reversed re-credits the reserved balance exactly once.
+    if (eventName.startsWith("transfer.")) {
+      const transferRef = cappedString(eventData["reference"], 200);
+      const transferCode = cappedString(eventData["transfer_code"], 200);
+      if (transferRef || transferCode) {
+        const { data: orgRows } = await db.from("organizations").select("*");
+        for (const row of orgRows ?? []) {
+          const org = mapOrgFromDB(row);
+          const history = org.payoutHistory ?? [];
+          const idx = history.findIndex((e) => e.reference === transferRef || (transferCode && e.transferCode === transferCode));
+          if (idx < 0) continue;
+          const entry = history[idx]!;
+          if (entry.status !== "pending") break;
+          const failed = eventName === "transfer.failed" || eventName === "transfer.reversed";
+          const updated = history.map((e, i) => i === idx ? { ...e, status: failed ? ("failed" as const) : ("completed" as const) } : e);
+          await db.from("organizations").update({
+            payout_history: updated,
+            ...(failed ? {
+              net_balance: Math.round(((org.netBalance ?? 0) + entry.amount) * 100) / 100,
+              total_withdrawn: Math.max(0, Math.round(((org.totalWithdrawn ?? 0) - entry.amount) * 100) / 100),
+            } : {}),
+          }).eq("id", org.id);
+          break;
+        }
+      }
+      res.sendStatus(200);
+      return;
+    }
+
+    if (eventName !== "charge.success") {
       res.sendStatus(200);
       return;
     }
@@ -2091,7 +2365,7 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
           email: memberEmail,
         });
         if (!bindingError) {
-          await processSuccessfulMemberPayment(
+          const grant = await processSuccessfulMemberPayment(
             org,
             reference,
             cappedString(metadata["member_name"], 120) || memberEmail,
@@ -2100,6 +2374,12 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
             null,
             expectedAmount,
           );
+          if (grant.ok === false && grant.status >= 409) {
+            // Paid but not granted (limit/processing/ledger): 500 so
+            // Paystack retries instead of silently dropping the grant.
+            res.status(500).send("Grant pending");
+            return;
+          }
         } else {
           console.warn("[WEBHOOK] Member payment binding mismatch; not granted.");
         }
@@ -2113,7 +2393,8 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
         isValidEmail(email) &&
         !validatePaystackTx(tx, { reference, amountPesewas: expectedAmount, email })
       ) {
-        await grantProSubscription(email, reference, billingCycle, expectedAmount);
+        const grant = await grantProSubscription(email, reference, billingCycle, expectedAmount);
+        if (grant.ok === false && grant.status >= 409) { res.status(500).send("Grant pending"); return; }
       } else {
         console.warn("[WEBHOOK] Pro payment binding mismatch; not granted.");
       }
@@ -2124,10 +2405,11 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
         metadata["billing_cycle"] === "yearly" ? "yearly" : "monthly";
       const email = normalizeEmail(metadata["admin_email"]);
       const org = orgId ? await fetchOrgById(orgId) : null;
-      if (org && (tier === "pro" || tier === "enterprise") && isValidEmail(email)) {
+      if (org && (tier === "pro" || tier === "enterprise") && isValidEmail(email) && email === normalizeEmail(org.managerEmail)) {
         const expectedAmount = ORG_PRICE_PESEWAS[tier][billingCycle];
         if (!validatePaystackTx(tx, { reference, amountPesewas: expectedAmount, email })) {
-          await grantOrgTier(org, tier, billingCycle, reference, expectedAmount, email);
+          const grant = await grantOrgTier(org, tier, billingCycle, reference, expectedAmount, email);
+          if (grant.ok === false && grant.status >= 409) { res.status(500).send("Grant pending"); return; }
         } else {
           console.warn("[WEBHOOK] Org plan binding mismatch; not granted.");
         }
@@ -2219,7 +2501,7 @@ router.post(
         sanitizePhotoUri(body["photoUri"]),
         expectedAmount,
       );
-      if (!result.ok) {
+      if (result.ok === false) {
         res.status(result.status).json({ error: result.error });
         return;
       }
@@ -2256,50 +2538,60 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
     }
 
     const body = isRecord(req.body) ? req.body : {};
+    if (!inviteAcceptable(org, inviteFromRequest(req, body))) {
+      res.status(403).json({
+        error: "A valid, unexpired invite code from this organization is required to join.",
+        code: "INVITE_REQUIRED",
+      });
+      return;
+    }
     const memberName = cappedString(body["memberName"], 120);
     const memberEmail = normalizeEmail(body["memberEmail"]);
     if (!memberName) {
       res.status(400).json({ error: "Member name is required." });
       return;
     }
-    if (memberEmail && !isValidEmail(memberEmail)) {
-      res.status(400).json({ error: "Member email is invalid." });
+    if (!isValidEmail(memberEmail)) {
+      res.status(400).json({ error: "A valid member email is required." });
+      return;
+    }
+    const customFieldsData = sanitizeCustomFieldsData(body["customFieldsData"]);
+    const photoUri = sanitizePhotoUri(body["photoUri"]);
+    const formError = validateMemberForm(org, customFieldsData, photoUri);
+    if (formError) {
+      res.status(400).json({ error: formError });
       return;
     }
 
-    const { data: existingRows } = await db
+    const { data: existingRows, error: existingError } = await db
       .from("org_members")
       .select("*")
       .eq("org_id", orgId)
-      .eq("status", "active");
-    const existingMembers = (existingRows ?? []).map(mapMemberFromDB);
-
-    const emailMatch = memberEmail
-      ? existingMembers.find((m) => normalizeEmail(m.memberEmail) === memberEmail)
-      : undefined;
-    if (emailMatch) {
-      res.status(200).json({
-        member: emailMatch,
-        issuedCard: { id: emailMatch.cardId, ...issueCard(org, emailMatch) },
-        organization: publicOrgDTO(org),
-        alreadyMember: true,
-      });
+      .in("status", ["active", "revoked"]);
+    if (existingError) {
+      res.status(503).json({ error: "Membership check unavailable. Please try again shortly." });
       return;
     }
+    const existingMembers = (existingRows ?? []).map(mapMemberFromDB);
 
-    const nameMatch = existingMembers.find(
-      (m) => m.memberName.trim().toLowerCase() === memberName.toLowerCase(),
+    // Duplicate (email or name, active or revoked): never return the
+    // existing pass/token — knowing an email is not proof of ownership.
+    const duplicate = existingMembers.find(
+      (m) =>
+        normalizeEmail(m.memberEmail) === memberEmail ||
+        m.memberName.trim().toLowerCase() === memberName.toLowerCase(),
     );
-    if (nameMatch) {
+    if (duplicate) {
       res.status(409).json({
         error:
-          "A member with this name already exists in this organization. If that is you, join with the email address you originally used, or contact the organization.",
+          "A member with this name or email already exists in this organization. Contact the organization if this is you.",
         code: "DUPLICATE_MEMBER",
       });
       return;
     }
 
-    if (existingMembers.length >= effectiveMemberLimit(org)) {
+    const activeCount = existingMembers.filter((m) => m.status === "active").length;
+    if (activeCount >= effectiveMemberLimit(org)) {
       res.status(409).json({
         error: "This organization has reached its member limit.",
         code: "MEMBER_LIMIT_REACHED",
@@ -2311,9 +2603,9 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
       id: randomId("mem"),
       orgId: org.id,
       memberName,
-      memberEmail: memberEmail || undefined,
-      customFieldsData: sanitizeCustomFieldsData(body["customFieldsData"]),
-      photoUri: sanitizePhotoUri(body["photoUri"]),
+      memberEmail,
+      customFieldsData,
+      photoUri,
       cardId: randomId("card_org"),
       status: "active",
       verificationToken: generateVerificationToken(),
@@ -2323,8 +2615,14 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
     };
 
     const { error: insertError } = await db.from("org_members").insert(mapMemberToDB(member));
-    if (insertError) throw insertError;
-    await recountActiveMembers(org.id);
+    if (insertError) {
+      if (insertError.code === "23505") {
+        res.status(409).json({ error: "A member with this email already exists in this organization.", code: "DUPLICATE_MEMBER" });
+        return;
+      }
+      throw insertError;
+    }
+    await recountActiveMembers(org.id).catch(() => {});
 
     const freshOrg = (await fetchOrgById(org.id)) ?? org;
     res.status(201).json({
@@ -2395,7 +2693,16 @@ router.post(
         return;
       }
 
-      const activeCount = await countActiveMembers(org.id);
+      if (org.membershipFee > 0 && body["compMembers"] !== true && body["confirmComp"] !== true && body["compConfirmed"] !== true) {
+        res.status(400).json({
+          error: "This organization charges a membership fee. Confirm these imported members are complimentary (compMembers) or have them join with payment.",
+          code: "COMP_CONFIRMATION_REQUIRED",
+        });
+        return;
+      }
+      let activeCount: number;
+      try { activeCount = await countActiveMembers(org.id); }
+      catch { res.status(503).json({ error: "Membership check unavailable." }); return; }
       if (activeCount + incoming.length > effectiveMemberLimit(org)) {
         res.status(409).json({
           error: `Import would exceed this organization's member limit (${effectiveMemberLimit(org)}).`,
@@ -2404,6 +2711,12 @@ router.post(
         return;
       }
 
+      const { data: existingRows, error: existingError } = await db
+        .from("org_members").select("member_email, member_name, status")
+        .eq("org_id", org.id).in("status", ["active", "revoked"]);
+      if (existingError) { res.status(503).json({ error: "Membership check unavailable." }); return; }
+      const seenEmails = new Set((existingRows ?? []).map((r: any) => normalizeEmail(r.member_email)).filter(Boolean));
+      const seenNames = new Set((existingRows ?? []).map((r: any) => String(r.member_name).trim().toLowerCase()));
       const records: OrgMember[] = [];
       for (const raw of incoming) {
         if (!isRecord(raw)) {
@@ -2416,10 +2729,16 @@ router.post(
           res.status(400).json({ error: "Each imported member needs a name." });
           return;
         }
-        if (memberEmail && !isValidEmail(memberEmail)) {
-          res.status(400).json({ error: `Invalid member email for "${memberName}".` });
+        if (!isValidEmail(memberEmail)) {
+          res.status(400).json({ error: `A valid member email is required for "${memberName}".` });
           return;
         }
+        if (seenEmails.has(memberEmail) || seenNames.has(memberName.toLowerCase())) {
+          res.status(409).json({ error: `Duplicate member in import or roster: "${memberName}". Nothing was imported.`, code: "DUPLICATE_MEMBER" });
+          return;
+        }
+        seenEmails.add(memberEmail);
+        seenNames.add(memberName.toLowerCase());
         records.push({
           id: randomId("mem"),
           orgId: org.id,
@@ -2439,13 +2758,22 @@ router.post(
       const { error: insertError } = await db
         .from("org_members")
         .insert(records.map(mapMemberToDB));
-      if (insertError) throw insertError;
-      await recountActiveMembers(org.id);
+      if (insertError) {
+        if (insertError.code === "23505") {
+          res.status(409).json({ error: "Duplicate member email in import. Nothing was imported.", code: "DUPLICATE_MEMBER" });
+          return;
+        }
+        throw insertError;
+      }
+      await recountActiveMembers(org.id).catch(() => {});
 
       const freshOrg = (await fetchOrgById(org.id)) ?? org;
       res.json({
         success: true,
         importedCount: records.length,
+        // Server-issued records are the only real passes; client must
+        // cache these, never its locally invented rows.
+        members: records,
         organization: managerOrgDTO(freshOrg),
       });
     } catch {
@@ -2505,10 +2833,10 @@ router.post(
 
       const presented = req.headers["x-manager-pin"];
       const pin = typeof presented === "string" ? presented.trim() : "";
-      if (!pin) {
-        res.status(401).json({
-          error: "Manager PIN required. Send it in the x-manager-pin header.",
-          code: "MANAGER_PIN_REQUIRED",
+      if (normalizeEmail(user.email) !== normalizeEmail(org.managerEmail)) {
+        res.status(403).json({
+          error: "Claim with the signed-in account that matches the organization manager email.",
+          code: "MANAGER_EMAIL_MISMATCH",
         });
         return;
       }
@@ -2517,7 +2845,11 @@ router.post(
         .select("manager_pin")
         .eq("id", org.id)
         .maybeSingle();
-      if (isWeakPin(pin) || !verifyManagerPinAgainstStored(pin, orgRow?.manager_pin)) {
+      // PIN is optional when the signed-in email matches the manager
+      // email (that account is the identity proof; legacy PINs were
+      // exposed and are rotated below either way). A presented PIN
+      // must still verify against a current-format hash.
+      if (pin && (!(orgRow?.manager_pin ?? "").startsWith("pbkdf2$") || pin.length < 6 || isWeakPin(pin) || !verifyManagerPinAgainstStored(pin, orgRow?.manager_pin))) {
         res.status(403).json({
           error:
             "Invalid manager PIN. If this organization still uses a default PIN, reset it via email first, then claim ownership.",
@@ -2536,9 +2868,14 @@ router.post(
 
       // Conditional update closes the two-claimants race: only writes
       // while unclaimed or already the caller's.
+      const rotatedPin = generateManagerPin();
       const { data: updated, error } = await db
         .from("organizations")
-        .update({ manager_user_id: user.id })
+        .update({
+          manager_user_id: user.id,
+          manager_pin: hashManagerPin(rotatedPin),
+          manager_pin_rotated_at: new Date().toISOString(),
+        })
         .eq("id", org.id)
         .or(`manager_user_id.is.null,manager_user_id.eq.${user.id}`)
         .select("id");
@@ -2562,7 +2899,15 @@ router.post(
       }
 
       const fresh = (await fetchOrgById(org.id)) ?? { ...org, managerUserId: user.id };
-      res.json({ ok: true, organization: managerOrgDTO(fresh) });
+      if (resendConfigured()) {
+        await sendResendEmail(
+          org.managerEmail,
+          "Your nascard organization was claimed",
+          `Organization "${org.name}" is now linked to your signed-in manager account and its manager PIN was rotated. If this was not you, reset the PIN by email immediately and contact support.`,
+        );
+      }
+      // Rotated PIN returned exactly once to the claiming manager.
+      res.json({ ok: true, organization: managerOrgDTO(fresh), managerPin: rotatedPin });
     } catch {
       res.status(500).json({ error: "Failed to claim ownership." });
     }
@@ -2737,11 +3082,8 @@ router.post(
 const SHARE_PAYLOAD_STRING_FIELDS: Record<string, number> = {
   title: 120,
   nameOnCard: 120,
-  idNumber: 80,
   cardType: 40,
   expiryDate: 40,
-  orgName: 120,
-  issuer: 120,
   barcodeFormat: 20,
   primaryColor: 7,
   accentColor: 7,
@@ -2777,6 +3119,11 @@ function sanitizeSharePayload(value: unknown): Record<string, unknown> | null {
 
 router.post("/share-links", shareLinkRateLimit, async (req: Request, res: Response) => {
   try {
+    const user = await authenticateSupabaseJwt(req);
+    if (!user) {
+      res.status(401).json({ error: "Sign in to create a share link.", code: "AUTH_REQUIRED" });
+      return;
+    }
     const body = isRecord(req.body) ? req.body : {};
     const payload = sanitizeSharePayload(body["payload"]);
     if (!payload) {
@@ -2789,8 +3136,8 @@ router.post("/share-links", shareLinkRateLimit, async (req: Request, res: Respon
     const requestedHours = body["expiresInHours"];
     const expiresInHours =
       requestedHours === undefined ? 24 : Number(requestedHours);
-    if (!Number.isFinite(expiresInHours) || expiresInHours <= 0 || expiresInHours > 72) {
-      res.status(400).json({ error: "expiresInHours must be greater than 0 and at most 72." });
+    if (!Number.isFinite(expiresInHours) || expiresInHours <= 0 || expiresInHours > 24) {
+      res.status(400).json({ error: "expiresInHours must be greater than 0 and at most 24." });
       return;
     }
     const expiresAt = new Date(Date.now() + expiresInHours * 60 * 60 * 1000);
@@ -2841,10 +3188,17 @@ router.get("/share-links/:token", shareLinkRateLimit, async (req: Request, res: 
       return;
     }
     if (row.revoked_at || new Date(row.expires_at).getTime() <= Date.now()) {
+      await db.from("share_links").delete().eq("token_hash", sha256Hex(token));
       res.status(410).json({ error: "This share link has expired or been revoked.", code: "SHARE_LINK_GONE" });
       return;
     }
-    res.json({ payload: row.payload, expiresAt: row.expires_at, createdAt: row.created_at });
+    res.json({
+      payload: row.payload,
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
+      verified: false,
+      disclaimer: "Shared card preview only — not a verified pass and not proof of membership.",
+    });
   } catch {
     res.status(500).json({ error: "Failed to load share link." });
   }
@@ -2881,10 +3235,14 @@ router.post(
         return;
       }
       if (!row.revoked_at) {
-        await db
+        const { error: revokeError } = await db
           .from("share_links")
-          .update({ revoked_at: new Date().toISOString() })
+          .update({ revoked_at: new Date().toISOString(), payload: {} })
           .eq("id", row.id);
+        if (revokeError) {
+          res.status(500).json({ error: "Failed to revoke share link." });
+          return;
+        }
       }
       res.json({ ok: true, revoked: true });
     } catch {
@@ -3039,9 +3397,9 @@ router.post(
       const code = cappedString(body["code"], 6);
       const newPin = cappedString(body["newPin"], 8);
 
-      if (!/^\d{4,8}$/.test(newPin) || isWeakPin(newPin)) {
+      if (!/^\d{6,8}$/.test(newPin) || isWeakPin(newPin)) {
         res.status(400).json({
-          error: "New PIN must be 4-8 digits and not a default/weak PIN like 1234.",
+          error: "New PIN must be 6-8 digits and not a default/weak PIN.",
           code: "WEAK_PIN",
         });
         return;
@@ -3112,10 +3470,23 @@ router.post(
         return;
       }
 
-      const { error: pinError } = await db
+      // Email-owner reset also unclaims any prior JWT ownership: if an
+      // attacker claimed with an exposed PIN, the real manager recovers
+      // full control here and re-claims with the new PIN.
+      let { error: pinError } = await db
         .from("organizations")
-        .update({ manager_pin: hashManagerPin(newPin) })
+        .update({
+          manager_pin: hashManagerPin(newPin),
+          manager_pin_rotated_at: new Date().toISOString(),
+          manager_user_id: null,
+        })
         .eq("id", orgId);
+      if (pinError && isMissingTableError(pinError)) {
+        ({ error: pinError } = await db
+          .from("organizations")
+          .update({ manager_pin: hashManagerPin(newPin) })
+          .eq("id", orgId));
+      }
       if (pinError) {
         res.status(500).json({
           error: "PIN reset failed after the code was used. Request a new code and try again.",
@@ -3142,6 +3513,7 @@ router.post(
 router.post(
   "/organizations/:id/verify",
   tokenVerifyRateLimit,
+  requireManagerPin,
   async (req: Request, res: Response) => {
     try {
       const orgId = cappedString(req.params["id"], 128);
@@ -3164,7 +3536,7 @@ router.post(
           return;
         }
         const payload = verifySignedQrToken(token, secret);
-        if (!payload || (orgId && orgId !== "global" && payload.orgId !== orgId)) {
+        if (!payload || payload.orgId !== orgId) {
           res.json({ valid: false, reason: "UNKNOWN_TOKEN", message: "No record found." });
           return;
         }
@@ -3181,7 +3553,7 @@ router.post(
         }
         memberRow = data;
       } else {
-        if (process.env.STATIC_QR_REVOKED === "true") {
+        if (process.env.STATIC_QR_ACCEPTED !== "true") {
           res.json({
             valid: false,
             reason: "STATIC_QR_REVOKED",
@@ -3189,11 +3561,8 @@ router.post(
           });
           return;
         }
-        let query = db.from("org_members").select("*").eq("verification_token", token);
-        if (orgId && orgId !== "global") {
-          query = query.eq("org_id", orgId);
-          await autoExpireMembers(orgId);
-        }
+        const query = db.from("org_members").select("*").eq("verification_token", token).eq("org_id", orgId);
+        await autoExpireMembers(orgId);
         const { data, error } = await query.maybeSingle();
         if (error || !data) {
           res.json({ valid: false, reason: "UNKNOWN_TOKEN", message: "No record found." });
@@ -3294,7 +3663,7 @@ router.delete(
 router.post(
   "/organizations/:id/withdraw",
   managerRateLimit,
-  requireDangerousRoutesEnabled,
+  requireWithdrawalsEnabled,
   requireManagerPin,
   async (req: Request, res: Response) => {
     try {
@@ -3318,10 +3687,30 @@ router.post(
         return;
       }
 
+      const idempotencyKey = cappedString(
+        req.headers["idempotency-key"] ?? body["idempotencyKey"],
+        128,
+      );
+      if (!idempotencyKey) {
+        res.status(400).json({ error: "An idempotency-key header is required for withdrawals." });
+        return;
+      }
+      const priorPayout = (org.payoutHistory ?? []).find(
+        (e: any) => e?.idempotencyKey === idempotencyKey,
+      );
+      if (priorPayout) {
+        res.json({ success: true, duplicate: true, payout: { ...priorPayout, accountNumber: maskAccountNumber(priorPayout.accountNumber) }, organization: managerOrgDTO(org) });
+        return;
+      }
       const bankCode = cappedString(body["bankCode"], 30).toUpperCase();
       const bankName = cappedString(body["bankName"], 80);
       const accountNumber = cappedString(body["accountNumber"], 40).replace(/\s/g, "");
       const accountName = cappedString(body["accountName"], 120) || org.managerName;
+      const bound = org.payoutBankDetails;
+      if (bound && (bound.bankCode !== bankCode || bound.accountNumber !== accountNumber)) {
+        res.status(403).json({ error: "Payout destination does not match the verified bank details on file. Contact support to change it." });
+        return;
+      }
       if (!bankCode || !bankName || !accountNumber || !accountName) {
         res.status(400).json({
           error: "bankCode, bankName, accountNumber and accountName are required.",
@@ -3333,6 +3722,23 @@ router.post(
         return;
       }
 
+      // Reserve atomically before any transfer: concurrent withdrawals
+      // cannot double-spend the same balance.
+      const { data: reserved, error: reserveError } = await db.rpc("reserve_org_withdrawal", {
+        p_org_id: org.id,
+        p_amount: amountGhs,
+      });
+      if (reserveError || reserved !== true) {
+        res.status(409).json({ error: "Insufficient available balance. No money was moved." });
+        return;
+      }
+      const releaseReservation = async () => {
+        const { error } = await db.rpc("release_org_withdrawal", {
+          p_org_id: org.id,
+          p_amount: amountGhs,
+        });
+        if (error) console.error(`[ORG] Withdrawal reservation release failed for org ${org.id}; reconciliation required`);
+      };
       const isMoMo = ["MTN", "VODAFONE", "AIRTELTIGO"].includes(bankCode);
       const recipientRes = await paystackRequest("POST", "/transferrecipient", {
         type: isMoMo ? "mobile_money" : "ghipss",
@@ -3343,6 +3749,7 @@ router.post(
       });
       const recipientCode = recipientRes?.data?.recipient_code;
       if (!recipientRes?.status || !recipientCode) {
+        await releaseReservation();
         res.status(502).json({
           error: "Payout recipient could not be created. No funds were moved.",
         });
@@ -3358,7 +3765,9 @@ router.post(
         reference,
       });
       const transferCode = transferRes?.data?.transfer_code;
-      if (!transferRes?.status || !transferCode) {
+      const transferStatus = cappedString(transferRes?.data?.status, 40).toLowerCase();
+      if (!transferRes?.status || !transferCode || ["failed", "reversed", "abandoned"].includes(transferStatus)) {
+        await releaseReservation();
         res.status(502).json({
           error: "Payout transfer was not accepted by Paystack. No funds were debited.",
         });
@@ -3378,13 +3787,14 @@ router.post(
         requestedAt: new Date().toISOString(),
         reference,
         transferCode,
+        ...({ idempotencyKey } as any),
       };
       const { error: updateError } = await db
         .from("organizations")
         .update({
-          net_balance: Math.round((currentNetBalance - amountGhs) * 100) / 100,
-          total_withdrawn: Math.round(((org.totalWithdrawn ?? 0) + amountGhs) * 100) / 100,
-          payout_bank_details: { bankCode, bankName, accountNumber, accountName },
+          // Balance + total_withdrawn already updated atomically by
+          // reserve_org_withdrawal above.
+          payout_bank_details: bound ?? { bankCode, bankName, accountNumber, accountName },
           payout_history: [payoutRecord, ...(org.payoutHistory ?? [])],
         })
         .eq("id", org.id);
@@ -3407,6 +3817,35 @@ router.post(
     } catch {
       res.status(500).json({ error: "Failed to process payout request." });
     }
+  },
+);
+
+// Rotate invite secret (manager auth). Old code dies immediately.
+router.post(
+  "/organizations/:id/invite/rotate",
+  managerRateLimit,
+  requireManagerPin,
+  async (req: Request, res: Response) => {
+    const org = mapOrgFromDB(res.locals["organizationRow"]);
+    let inviteCode = generateInviteCode(org.name);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { data: clash } = await db.from("organizations").select("id").eq("invite_code", inviteCode).maybeSingle();
+      if (!clash) break;
+      inviteCode = generateInviteCode(org.name);
+    }
+    const inviteExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    let { error } = await db.from("organizations")
+      .update({ invite_code: inviteCode, invite_expires_at: inviteExpiresAt, invite_rotated_at: new Date().toISOString() })
+      .eq("id", org.id);
+    if (error && isMissingTableError(error)) {
+      ({ error } = await db.from("organizations").update({ invite_code: inviteCode }).eq("id", org.id));
+    }
+    if (error) {
+      res.status(500).json({ error: "Failed to rotate invite code." });
+      return;
+    }
+    const fresh = (await fetchOrgById(org.id)) ?? { ...org, inviteCode, inviteExpiresAt };
+    res.json({ ok: true, organization: managerOrgDTO(fresh) });
   },
 );
 

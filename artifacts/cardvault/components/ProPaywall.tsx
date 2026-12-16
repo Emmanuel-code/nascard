@@ -16,6 +16,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PRO_PRICE_ANNUAL_GHS, PRO_PRICE_MONTHLY_GHS, usePro } from '@/contexts/ProContext';
 import { useProfile } from '@/contexts/ProfileContext';
+import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
 
 const FEATURE_PILLARS = [
@@ -80,6 +81,7 @@ export function ProPaywall({ visible, onClose }: Props) {
   const router = useRouter();
   const { checkProStatus } = usePro();
   const { profile } = useProfile();
+  const { accessToken, user } = useAuth();
 
   const [selectedPlan, setSelectedPlan] = useState<PlanOption>(PRO_PLANS[0]!);
   const [loading, setLoading] = useState(false);
@@ -165,6 +167,22 @@ export function ProPaywall({ visible, onClose }: Props) {
     try {
       const userEmail = validEmail();
       if (!userEmail) return;
+      // Restore requires signing in with the purchase email (the server
+      // checks the account token against it).
+      if (!accessToken) {
+        setMessage({
+          text: 'Sign in with the email you used to buy Pro first, then restore. Pro was not checked.',
+          ok: false,
+        });
+        return;
+      }
+      if (user?.email && user.email.trim().toLowerCase() !== userEmail) {
+        setMessage({
+          text: `You are signed in as ${user.email}. Restore needs the signed-in email to be the purchase email.`,
+          ok: false,
+        });
+        return;
+      }
       await Haptics.selectionAsync();
       // Restore requires the email used at purchase.
       const isProActive = await checkProStatus(userEmail);

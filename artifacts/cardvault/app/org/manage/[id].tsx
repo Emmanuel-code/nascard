@@ -42,7 +42,7 @@ export default function OrgManagerDashboardScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { session } = useAuth();
+  const { session, user } = useAuth();
   const {
     getOrgDetails,
     getOrgMembers,
@@ -53,10 +53,15 @@ export default function OrgManagerDashboardScreen() {
     bulkRevokeOrgMembers,
     deleteOrg,
     resetManagerPin,
+    rotateInviteCode,
   } = useOrg();
 
   const [org, setOrg] = useState<Organization | null>(null);
   const [members, setMembers] = useState<OrgMember[]>([]);
+  // Set when the roster fetch fails: the list on screen is then labelled
+  // as possibly out of date, never presented as live.
+  const [membersError, setMembersError] = useState<string | null>(null);
+  const [rotateBusy, setRotateBusy] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [showPosterModal, setShowPosterModal] = useState(false);
@@ -97,8 +102,8 @@ export default function OrgManagerDashboardScreen() {
   const [pinResetError, setPinResetError] = useState<string | null>(null);
   const [pinResetNotice, setPinResetNotice] = useState<string | null>(null);
 
-  // Claim ownership (signed-in manager links this org to their account)
-  const [claimPinInput, setClaimPinInput] = useState('');
+  // Claim ownership (signed-in manager links this org to their account;
+  // JWT only — the server rejects legacy PIN claims and rotates the PIN)
   const [claimBusy, setClaimBusy] = useState(false);
 
   // Danger Zone Org Deletion Modal
@@ -107,7 +112,28 @@ export default function OrgManagerDashboardScreen() {
   const [deletePinInput, setDeletePinInput] = useState('');
   const [isDeletingOrg, setIsDeletingOrg] = useState(false);
 
-  const handleBulkCsvImport = async () => {
+  const handleBulkCsvImport = () => {
+    if (!csvText.trim()) {
+      Alert.alert('CSV Text Required', 'Please paste CSV rows (e.g., Name, Email, MemberID or custom columns).');
+      return;
+    }
+    // Paid org: bulk import grants complimentary passes (members do not
+    // pay). The server requires explicit confirmation of that.
+    if (org && org.membershipFee > 0) {
+      Alert.alert(
+        'Complimentary Passes?',
+        `This organization charges a membership fee. Importing gives these members complimentary passes without payment. Continue?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Import as Complimentary', onPress: () => void performBulkCsvImport(true) },
+        ],
+      );
+      return;
+    }
+    void performBulkCsvImport(false);
+  };
+
+  const performBulkCsvImport = async (confirmComp: boolean) => {
     if (!csvText.trim()) {
       Alert.alert('CSV Text Required', 'Please paste CSV rows (e.g., Name, Email, MemberID or custom columns).');
       return;
@@ -231,7 +257,8 @@ export default function OrgManagerDashboardScreen() {
           memberEmail: mEmail,
           customFieldsData: customData,
           status: 'active',
-          verificationToken: `vtoken_${org?.id || id}_mem_${Date.now()}_${i}`,
+          // No client-minted verificationToken: only the server issues
+          // member credentials.
           joinedAt: new Date().toISOString(),
         });
         importedCount++;
@@ -239,24 +266,25 @@ export default function OrgManagerDashboardScreen() {
 
       if (importedCount > 0) {
         const targetOrgId = org?.id || id || 'org';
-        await bulkAddOrgMembers(targetOrgId, newMembers);
-        setMembers((prev) => {
-          const byId = new Map(prev.map((m) => [m.id, m]));
-          newMembers.forEach((m) => byId.set(m.id, m));
-          return Array.from(byId.values());
-        });
+        // Server dedupes and returns the members it kept; only those are
+        // shown/cached — the parsed CSV rows themselves never are.
+        const serverMembers = await bulkAddOrgMembers(targetOrgId, newMembers, { confirmComp });
+        const mergedById = new Map(members.map((m) => [m.id, m]));
+        serverMembers.forEach((m) => mergedById.set(m.id, m));
+        const mergedMembers = Array.from(mergedById.values());
+        setMembers(mergedMembers);
+        setMembersError(null);
         if (org) {
-          setOrg({
-            ...org,
-            activeMemberCount: (org.activeMemberCount || 0) + importedCount,
-          });
+          setOrg({ ...org, activeMemberCount: mergedMembers.length });
         }
         await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        const joinLink = `nascard://org/join/${org?.id || id}`;
+        const joinLink = org?.inviteCode
+          ? `nascard://org/join/${encodeURIComponent(org.inviteCode)}`
+          : 'Ask the manager for the invite code';
 
         Alert.alert(
           'Smart Import Complete! 🎉',
-          `The server accepted ${importedCount} member records.\n\nDetected Fields: ${headers.join(', ')}\n\nMembers can claim their cards via the invite code or join link.\n\nJoin Link: ${joinLink}`,
+          `The server accepted ${serverMembers.length} member records${serverMembers.length < importedCount ? ` (${importedCount - serverMembers.length} duplicate rows were skipped)` : ''}.\n\nDetected Fields: ${headers.join(', ')}\n\nMembers can claim their cards via the invite code or join link.\n\nJoin Link: ${joinLink}`,
           [
             {
               text: 'Copy Join Link',
@@ -322,7 +350,8 @@ export default function OrgManagerDashboardScreen() {
       Alert.alert('No Members', 'There are no member records to export.');
       return;
     }
-    const headers = ['Member ID', 'Member Name', 'Email', 'Status', 'Joined Date', 'Expires Date', 'Verification Token'];
+    // Exports never carry verificationToken — it is a live credential.
+    const headers = ['Member ID', 'Member Name', 'Email', 'Status', 'Joined Date', 'Expires Date'];
     const rows = members.map((m) => [
       `"${m.id}"`,
       `"${m.memberName}"`,
@@ -330,7 +359,6 @@ export default function OrgManagerDashboardScreen() {
       `"${m.status}"`,
       `"${new Date(m.joinedAt).toLocaleDateString()}"`,
       `"${m.expiresAt ? new Date(m.expiresAt).toLocaleDateString() : 'Permanent'}"`,
-      `"${m.verificationToken}"`,
     ]);
     const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
     try {
@@ -355,7 +383,6 @@ export default function OrgManagerDashboardScreen() {
           status: m.status,
           joinedAt: m.joinedAt,
           expiresAt: m.expiresAt || null,
-          verificationToken: m.verificationToken,
           customFields: m.customFieldsData || {},
         })),
       },
@@ -375,7 +402,7 @@ export default function OrgManagerDashboardScreen() {
     const sqlInserts = members
       .map(
         (m) =>
-          `INSERT INTO members (id, org_id, member_name, email, status, joined_at, verification_token) VALUES ('${m.id}', '${org.id}', '${m.memberName.replace(/'/g, "''")}', '${m.memberEmail || ''}', '${m.status}', '${m.joinedAt}', '${m.verificationToken}');`,
+          `INSERT INTO members (id, org_id, member_name, email, status, joined_at) VALUES ('${m.id}', '${org.id}', '${m.memberName.replace(/'/g, "''")}', '${(m.memberEmail || '').replace(/'/g, "''")}', '${m.status}', '${m.joinedAt}');`,
       )
       .join('\n');
     const fullSql = sqlHeader + sqlInserts;
@@ -392,17 +419,28 @@ export default function OrgManagerDashboardScreen() {
     if (!id) return;
     if (showRefreshingSpinner) setIsRefreshing(true);
     try {
-      const [orgRes, memberRes] = await Promise.all([
+      const [orgResult, memberResult] = await Promise.allSettled([
         getOrgDetails(id),
         getOrgMembers(id),
       ]);
-      if (orgRes) {
-        setOrg(orgRes);
+      if (orgResult.status === 'fulfilled' && orgResult.value) {
+        setOrg(orgResult.value);
         setLoadFailed(false);
       } else if (!showRefreshingSpinner) {
         setLoadFailed(true);
       }
-      if (memberRes) setMembers(memberRes);
+      if (memberResult.status === 'fulfilled') {
+        setMembers(memberResult.value);
+        setMembersError(null);
+      } else {
+        // Roster could not be refreshed: keep any list on screen but
+        // label it as possibly out of date — never present it as live.
+        const msg =
+          memberResult.reason?.message ||
+          'The member roster could not be loaded from the server.';
+        setMembersError(msg);
+        if (showRefreshingSpinner) Alert.alert('Roster Not Refreshed', msg);
+      }
     } catch (err) {
       console.warn('[Org Dashboard] Refresh error:', err);
       if (!showRefreshingSpinner) setLoadFailed(true);
@@ -429,7 +467,14 @@ export default function OrgManagerDashboardScreen() {
 
   const handleShareInvite = async () => {
     if (!org) return;
-    const inviteLink = `nascard://org/join/${org.id}`;
+    if (!org.inviteCode) {
+      Alert.alert(
+        'Invite Code Unavailable',
+        'This device does not have the invite code (it is only shown to the signed-in manager). Sign in as the manager and refresh, then share again.',
+      );
+      return;
+    }
+    const inviteLink = `nascard://org/join/${encodeURIComponent(org.inviteCode)}`;
     const msg = `Join ${org.name} on nascard to claim your digital pass! Invite Code: ${org.inviteCode}\nLink: ${inviteLink}`;
     try {
       await Share.share({ message: msg });
@@ -679,8 +724,8 @@ export default function OrgManagerDashboardScreen() {
       setPinResetError('Enter the code that was emailed to the manager.');
       return;
     }
-    if (!/^\d{4,8}$/.test(newPin)) {
-      setPinResetError('Choose a new PIN of 4 to 8 digits.');
+    if (!/^\d{6,8}$/.test(newPin)) {
+      setPinResetError('Choose a new PIN of 6 to 8 digits.');
       return;
     }
     if (newPin !== pinResetConfirmPin.trim()) {
@@ -701,7 +746,10 @@ export default function OrgManagerDashboardScreen() {
       setPinResetNewPin('');
       setPinResetConfirmPin('');
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert('PIN Reset', 'Your manager PIN has been changed. Use the new PIN from now on.');
+      Alert.alert(
+        'PIN Reset',
+        'Your manager PIN has been changed. Use the new PIN from now on. For security, the account ownership link was cleared — sign in as the manager and claim ownership again.',
+      );
     } catch (e: any) {
       setPinResetError(e?.message || 'The PIN could not be reset. Your current PIN is unchanged.');
     } finally {
@@ -715,26 +763,87 @@ export default function OrgManagerDashboardScreen() {
       Alert.alert('Sign In Required', 'Sign in first, then claim ownership of this organization.');
       return;
     }
-    const pin = claimPinInput.trim() || org.managerPin || '';
-    if (!pin) {
-      Alert.alert('Manager PIN Required', 'Enter the current manager PIN to claim ownership.');
+    // Claim requires the signed-in email to be the manager email. Legacy
+    // PIN claims are rejected by the server, so no PIN is sent.
+    const signedInEmail = user?.email?.trim().toLowerCase();
+    if (signedInEmail && org.managerEmail && signedInEmail !== org.managerEmail.trim().toLowerCase()) {
+      Alert.alert(
+        'Wrong Account',
+        `You are signed in as ${user?.email}, but this organization's manager email is ${org.managerEmail}. Sign in with the manager account to claim ownership. Nothing was changed.`,
+      );
       return;
     }
     setClaimBusy(true);
     try {
-      await orgApiPost(
+      const data = await orgApiPost(
         '/claim-ownership',
         {},
-        { 'x-manager-pin': pin, Authorization: `Bearer ${session.access_token}` },
+        { Authorization: `Bearer ${session.access_token}` },
       );
-      setClaimPinInput('');
+      // The server auto-rotates the manager PIN on claim and returns the
+      // new one exactly once — store it on this device immediately.
+      const newPin: string | undefined = data?.managerPin;
+      if (newPin) {
+        await resetManagerPin(org.id, newPin).catch(() => {});
+      }
+      setOrg((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(data?.organization || {}),
+              managerPin: newPin || prev.managerPin,
+              inviteCode: data?.organization?.inviteCode || prev.inviteCode,
+              payoutBankDetails: data?.organization?.payoutBankDetails || prev.payoutBankDetails,
+            }
+          : prev,
+      );
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert('Ownership Claimed', `"${org.name}" is now linked to your signed-in account.`);
+      Alert.alert(
+        'Ownership Claimed',
+        newPin
+          ? `"${org.name}" is now linked to your signed-in account.\n\nYour manager PIN was rotated for security. New manager PIN: ${newPin}\nSave it now — it is shown only once and the old PIN no longer works.`
+          : `"${org.name}" is now linked to your signed-in account.`,
+      );
     } catch (e: any) {
       Alert.alert('Claim Failed', e?.message || 'Ownership was not claimed. Nothing was changed.');
     } finally {
       setClaimBusy(false);
     }
+  };
+
+  const handleRotateInvite = () => {
+    if (!org || rotateBusy) return;
+    Alert.alert(
+      'Rotate Invite Code?',
+      'A new invite code and join link will be created. The current code and every link/QR poster using it will stop working immediately.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Rotate Code',
+          style: 'destructive',
+          onPress: async () => {
+            setRotateBusy(true);
+            try {
+              const updated = await rotateInviteCode(org.id);
+              setOrg((prev) =>
+                prev
+                  ? { ...prev, ...updated, managerPin: prev.managerPin || updated.managerPin }
+                  : updated,
+              );
+              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+              Alert.alert(
+                'Invite Code Rotated',
+                `New invite code: ${updated.inviteCode}\nShare the new join link/QR poster — the old one no longer works.`,
+              );
+            } catch (e: any) {
+              Alert.alert('Rotate Failed', e?.message || 'The invite code was not rotated.');
+            } finally {
+              setRotateBusy(false);
+            }
+          },
+        },
+      ],
+    );
   };
 
   const handleDeleteOrg = async () => {
@@ -771,6 +880,13 @@ export default function OrgManagerDashboardScreen() {
       Alert.alert('Manager Email Required', 'This organization has no manager email for payment receipts, so the upgrade was not started.');
       return;
     }
+    if (!org.managerPin && !session?.access_token) {
+      Alert.alert(
+        'Manager Sign-In Required',
+        'Upgrading requires manager authorization: sign in as the manager (or use a device with the manager PIN saved), then try again. You have not been charged.',
+      );
+      return;
+    }
     setIsUpgrading(true);
     try {
       // Server price table: Pro GH₵149/mo or GH₵1,430/yr;
@@ -786,7 +902,13 @@ export default function OrgManagerDashboardScreen() {
       try {
         const resp = await fetch(`${apiBase}/api/paystack/org-checkout`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          // Manager auth: PIN header and/or signed-in JWT; email must be
+          // the manager email (sent below).
+          headers: {
+            'Content-Type': 'application/json',
+            ...(org.managerPin ? { 'x-manager-pin': org.managerPin } : {}),
+            ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+          },
           signal: controller.signal,
           body: JSON.stringify({
             email: org.managerEmail,
@@ -926,7 +1048,7 @@ export default function OrgManagerDashboardScreen() {
             </View>
             <View style={styles.inviteBadgeBox}>
               <Text style={styles.inviteBadgeTitle}>INVITE CODE</Text>
-              <Text style={styles.inviteBadgeCode}>{org.inviteCode}</Text>
+              <Text style={styles.inviteBadgeCode}>{org.inviteCode || '—'}</Text>
             </View>
           </View>
 
@@ -942,10 +1064,21 @@ export default function OrgManagerDashboardScreen() {
 
             <TouchableOpacity
               style={[styles.bannerActionBtn, { backgroundColor: 'rgba(255,255,255,0.2)' }]}
-              onPress={() => router.push('/org/scan-verify' as any)}
+              onPress={() => router.push({ pathname: '/org/scan-verify', params: { orgId: org.id } } as any)}
             >
               <Ionicons name="scan" size={16} color="#FFFFFF" />
               <Text style={styles.bannerActionText}>Check-in Scanner</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.bannerActionBtn, { backgroundColor: 'rgba(255,255,255,0.2)', opacity: rotateBusy ? 0.6 : 1 }]}
+              onPress={handleRotateInvite}
+              disabled={rotateBusy}
+              accessibilityLabel="Rotate invite code"
+              accessibilityRole="button"
+            >
+              <Ionicons name="refresh" size={16} color="#FFFFFF" />
+              <Text style={styles.bannerActionText}>{rotateBusy ? 'Rotating…' : 'Rotate Invite Code'}</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -1091,9 +1224,15 @@ export default function OrgManagerDashboardScreen() {
 
               <View style={styles.qrCenter}>
                 <View style={styles.qrBorderBox}>
-                  <QRCode value={`nascard://org/join/${org.id}`} size={160} color="#000000" backgroundColor="#FFFFFF" />
+                  {org.inviteCode ? (
+                    <QRCode value={`nascard://org/join/${encodeURIComponent(org.inviteCode)}`} size={160} color="#000000" backgroundColor="#FFFFFF" />
+                  ) : (
+                    <Text style={{ color: colors.mutedForeground, textAlign: 'center', padding: 16 }}>
+                      Sign in as the manager to show the invite QR code.
+                    </Text>
+                  )}
                 </View>
-                <Text style={[styles.qrCodeText, { color: colors.foreground }]}>Code: {org.inviteCode}</Text>
+                <Text style={[styles.qrCodeText, { color: colors.foreground }]}>Code: {org.inviteCode || '—'}</Text>
               </View>
 
               <TouchableOpacity
@@ -1212,12 +1351,23 @@ export default function OrgManagerDashboardScreen() {
             </Text>
           </View>
 
+          {membersError ? (
+            <View style={{ backgroundColor: '#EF444418', borderColor: '#EF444440', borderWidth: 1, borderRadius: 12, padding: 12, marginBottom: 10 }}>
+              <Text style={{ color: '#EF4444', fontSize: 13, fontFamily: 'Inter_600SemiBold' }}>
+                Roster could not be refreshed — {members.length > 0 ? 'the list below may be out of date.' : 'no member list is shown.'}
+              </Text>
+              <Text style={{ color: colors.mutedForeground, fontSize: 12, fontFamily: 'Inter_400Regular', marginTop: 2 }}>
+                {membersError}
+              </Text>
+            </View>
+          ) : null}
+
           {members.length === 0 ? (
             <View style={[styles.emptyRoster, { backgroundColor: colors.card, borderColor: colors.border }]}>
               <Ionicons name="people-outline" size={36} color={colors.mutedForeground} />
               <Text style={[styles.emptyRosterTitle, { color: colors.foreground }]}>No members joined yet</Text>
               <Text style={[styles.emptyRosterSub, { color: colors.mutedForeground }]}>
-                Share your invite code <Text style={{ fontFamily: 'Inter_700Bold' }}>{org.inviteCode}</Text> or display your front desk QR poster!
+                Share your invite code <Text style={{ fontFamily: 'Inter_700Bold' }}>{org.inviteCode || '—'}</Text> or display your front desk QR poster!
               </Text>
             </View>
           ) : (
@@ -1330,18 +1480,9 @@ export default function OrgManagerDashboardScreen() {
               <View style={{ gap: 8, marginTop: 6 }}>
                 <Text style={[styles.activeInfoSub, { color: colors.mutedForeground }]}>
                   Signed in — link this organization to your account so ownership does not depend
-                  only on the manager PIN. The current manager PIN is required.
+                  only on the manager PIN. Your signed-in email must be the manager email
+                  ({org.managerEmail}). Claiming rotates the manager PIN; the new PIN is shown once.
                 </Text>
-                <TextInput
-                  style={[styles.withdrawInput, { backgroundColor: colors.background, borderColor: colors.border, color: colors.foreground }]}
-                  placeholder={org.managerPin ? 'Manager PIN (blank = use saved PIN)' : 'Current manager PIN'}
-                  placeholderTextColor={colors.mutedForeground}
-                  value={claimPinInput}
-                  onChangeText={setClaimPinInput}
-                  keyboardType="number-pad"
-                  secureTextEntry
-                  accessibilityLabel="Current manager PIN for claiming ownership"
-                />
                 <TouchableOpacity
                   style={[styles.withdrawActionBtn, { backgroundColor: colors.primary, opacity: claimBusy ? 0.6 : 1 }]}
                   onPress={handleClaimOwnership}
@@ -1968,7 +2109,7 @@ export default function OrgManagerDashboardScreen() {
                         {selectedMemberToPrint.memberEmail || 'Member'}
                       </Text>
                       <Text style={{ fontSize: 11, fontFamily: 'Inter_700Bold', color: org.cardLayout === 'executive_gold' ? '#FFD700' : '#F59E0B', marginTop: 4 }}>
-                        Token: {selectedMemberToPrint.verificationToken.slice(0, 12)}...
+                        Member ID: {selectedMemberToPrint.id}
                       </Text>
                     </View>
                   </View>
@@ -1986,7 +2127,7 @@ export default function OrgManagerDashboardScreen() {
                 style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 14 }]}
                 onPress={async () => {
                   if (!selectedMemberToPrint) return;
-                  const printPayload = `nascard Physical PVC ID Card Spec:\nOrganization: ${org.name}\nName: ${selectedMemberToPrint.memberName}\nEmail: ${selectedMemberToPrint.memberEmail || 'N/A'}\nVerification Token: ${selectedMemberToPrint.verificationToken}\nFormat: CR80 Standard (85.6mm x 53.98mm)\nPrint Resolution: 300 DPI`;
+                  const printPayload = `nascard Physical PVC ID Card Spec:\nOrganization: ${org.name}\nName: ${selectedMemberToPrint.memberName}\nEmail: ${selectedMemberToPrint.memberEmail || 'N/A'}\nMember ID: ${selectedMemberToPrint.id}\nFormat: CR80 Standard (85.6mm x 53.98mm)\nPrint Resolution: 300 DPI`;
                   try {
                     await Share.share({ message: printPayload, title: `${selectedMemberToPrint.memberName}_PVC_Card.txt` });
                   } catch (e) {
@@ -2076,7 +2217,7 @@ export default function OrgManagerDashboardScreen() {
                     editable={!pinResetBusy}
                     accessibilityLabel="PIN reset code from email"
                   />
-                  <Text style={[styles.inputLabel, { color: colors.foreground }]}>New PIN (4–8 digits)</Text>
+                  <Text style={[styles.inputLabel, { color: colors.foreground }]}>New PIN (6–8 digits)</Text>
                   <TextInput
                     style={[styles.withdrawInput, { backgroundColor: colors.background, borderColor: colors.border, color: colors.foreground }]}
                     placeholder="New manager PIN"

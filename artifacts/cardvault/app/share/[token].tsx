@@ -392,7 +392,7 @@ export default function SharePage() {
         <View style={[styles.disclaimer, { backgroundColor: colors.muted, borderColor: colors.border }]}>
           <Ionicons name="information-circle-outline" size={16} color={colors.mutedForeground} />
           <Text style={[styles.disclaimerText, { color: colors.mutedForeground }]}>
-            This link expires and the sender can revoke it at any time. Anyone with the link can view the details above until then — only save it if you trust the sender.
+            These details were provided by the sender and are not verified by nascard. This link expires and the sender can revoke it at any time. Anyone with the link can view the details above until then — only save it if you trust the sender.
           </Text>
         </View>
       </ScrollView>

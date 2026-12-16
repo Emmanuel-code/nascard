@@ -86,6 +86,25 @@ export function dangerousRoutesEnabled(): boolean {
   return process.env.ENABLE_DANGEROUS_ROUTES === "true";
 }
 
+export function withdrawalsEnabled(): boolean {
+  return process.env.ENABLE_WITHDRAWALS === "true";
+}
+
+export function requireWithdrawalsEnabled(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (!withdrawalsEnabled()) {
+    res.status(503).json({
+      error: "Withdrawals are disabled. No money was moved.",
+      code: "WITHDRAWALS_DISABLED",
+    });
+    return;
+  }
+  next();
+}
+
 export function requireDangerousRoutesEnabled(
   _req: Request,
   res: Response,
@@ -205,6 +224,7 @@ export function bearerToken(req: Request): string {
 export interface JwtUser {
   id: string;
   email: string | null;
+  emailConfirmed: boolean;
 }
 
 /**
@@ -218,7 +238,13 @@ export async function authenticateSupabaseJwt(req: Request): Promise<JwtUser | n
   try {
     const { data, error } = await supabase.auth.getUser(token);
     if (error || !data?.user?.id) return null;
-    return { id: data.user.id, email: data.user.email ?? null };
+    return {
+      id: data.user.id,
+      email: data.user.email ?? null,
+      emailConfirmed: Boolean(
+        (data.user as { email_confirmed_at?: string | null }).email_confirmed_at,
+      ),
+    };
   } catch {
     return null;
   }
@@ -238,6 +264,8 @@ export async function authenticateSupabaseJwt(req: Request): Promise<JwtUser | n
  *   publicly exposed) even if they match the stored value. Managers on a
  *   default PIN use the email-OTP PIN reset, then claim ownership.
  */
+const pinFailures = new Map<string, { count: number; firstAt: number; lockedUntil: number }>();
+
 export async function requireManagerAuth(
   req: Request,
   res: Response,
@@ -314,7 +342,49 @@ export async function requireManagerAuth(
       return;
     }
 
-    if (isWeakPin(pin) || !verifyManagerPinAgainstStored(pin, orgRow.manager_pin)) {
+    // A claimed org is owned by its JWT account: a leaked PIN alone no
+    // longer grants manager access.
+    if (typeof orgRow.manager_user_id === "string" && orgRow.manager_user_id) {
+      res.status(403).json({
+        error:
+          "This organization is linked to a manager account. Sign in as that manager; the PIN alone is not enough.",
+        code: "MANAGER_JWT_REQUIRED",
+      });
+      return;
+    }
+
+    // Legacy plaintext / static-salt PINs were exposed by the old public
+    // dump. They never authenticate again: email-OTP reset first.
+    const storedPin = typeof orgRow.manager_pin === "string" ? orgRow.manager_pin : "";
+    if (!storedPin.startsWith("pbkdf2$")) {
+      res.status(403).json({
+        error:
+          "This organization's manager PIN must be reset by email before manager access is restored.",
+        code: "PIN_ROTATION_REQUIRED",
+      });
+      return;
+    }
+
+    const lockKey = `${orgId}:${req.ip || req.socket.remoteAddress || "unknown"}`;
+    const lock = pinFailures.get(lockKey);
+    if (lock && lock.lockedUntil > Date.now()) {
+      res.setHeader("Retry-After", String(Math.ceil((lock.lockedUntil - Date.now()) / 1000)));
+      res.status(429).json({
+        error: "Too many incorrect PIN attempts. Try again later or reset the PIN by email.",
+        code: "PIN_LOCKED",
+      });
+      return;
+    }
+
+    if (pin.length < 6 || isWeakPin(pin) || !verifyManagerPinAgainstStored(pin, storedPin)) {
+      const now = Date.now();
+      const entry =
+        lock && now - lock.firstAt < 15 * 60_000
+          ? lock
+          : { count: 0, firstAt: now, lockedUntil: 0 };
+      entry.count += 1;
+      if (entry.count >= 8) entry.lockedUntil = now + 15 * 60_000;
+      pinFailures.set(lockKey, entry);
       res.status(403).json({
         error:
           "Invalid manager PIN. If this organization still uses a default PIN, it must be reset before manager access is restored.",
@@ -322,6 +392,7 @@ export async function requireManagerAuth(
       });
       return;
     }
+    pinFailures.delete(lockKey);
 
     res.locals["organizationRow"] = orgRow;
     res.locals["managerAuthMethod"] = "pin";
@@ -366,7 +437,11 @@ export function createRateLimiter(options: {
       }
     }
 
-    const key = `${req.ip || req.socket.remoteAddress || "unknown"}:${req.baseUrl}${req.path}`;
+    const orgBucket =
+      typeof req.params?.["id"] === "string" && req.params["id"]
+        ? `org:${req.params["id"]}`
+        : `${req.baseUrl}${req.path}`;
+    const key = `${req.ip || req.socket.remoteAddress || "unknown"}:${orgBucket}`;
     const bucket = buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       buckets.set(key, { count: 1, resetAt: now + options.windowMs });

@@ -12,8 +12,9 @@ import {
 } from 'react-native';
 import { WebView, type WebViewNavigation } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useOrg } from '@/contexts/OrgContext';
+import { mergeServerOrg, useOrg } from '@/contexts/OrgContext';
 import { usePro } from '@/contexts/ProContext';
+import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
 
 const PAYSTACK_CHECKOUT_HOSTS = ['checkout.paystack.com', 'checkout.paystack.co'];
@@ -35,6 +36,7 @@ export default function PaymentScreen() {
     reference,
     memberName,
     memberEmail,
+    inviteCode,
     photoUri,
     customFieldsData: rawFields,
     orgTier,
@@ -45,6 +47,7 @@ export default function PaymentScreen() {
     reference: string;
     memberName: string;
     memberEmail: string;
+    inviteCode: string;
     photoUri: string;
     customFieldsData: string;
     orgTier: string;
@@ -56,6 +59,10 @@ export default function PaymentScreen() {
   const router = useRouter();
   const { verifyPaymentAndJoin } = useOrg();
   const { setProActive } = usePro();
+  const accessToken = useAuth()?.accessToken ?? null;
+  const authHeaders: Record<string, string> = accessToken
+    ? { Authorization: `Bearer ${accessToken}` }
+    : {};
 
   const [isVerifying, setIsVerifying] = useState(false);
   const [paymentDone, setPaymentDone] = useState(false);
@@ -99,7 +106,7 @@ export default function PaymentScreen() {
           if (orgId === 'pro_pass') {
             const res = await fetch(`${apiBase}/api/paystack/verify-subscription`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
               body: JSON.stringify({ reference, email: memberEmail }),
             });
             const text = await res.text();
@@ -188,7 +195,7 @@ export default function PaymentScreen() {
           const timeoutId = setTimeout(() => controller.abort(), 65000); // 65s — longer than Render cold start
           const res = await fetch(`${apiBase}/api/paystack/verify-subscription`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
             body: JSON.stringify({ reference, email: memberEmail }),
             signal: controller.signal,
           });
@@ -280,11 +287,12 @@ export default function PaymentScreen() {
             let list: any[] = [];
             try { list = rawOrgs ? JSON.parse(rawOrgs) : []; } catch { list = []; }
             const idx = list.findIndex((o: any) => o.id === cleanOrgId);
-            const merged = {
-              ...(idx >= 0 ? list[idx] : {}),
-              ...verifyData.organization,
-              managerPin: (idx >= 0 ? list[idx]?.managerPin : undefined) || verifyData.organization.managerPin,
-            };
+            // Server tier wins; invite/bank/manager fields the DTO omits
+            // are preserved from the local copy.
+            const merged = mergeServerOrg(
+              idx >= 0 ? list[idx] : undefined,
+              verifyData.organization,
+            );
             if (idx >= 0) list[idx] = merged;
             else list.push(merged);
             await AsyncStorage.setItem('@nascard:managed_orgs', JSON.stringify(list));
@@ -314,6 +322,7 @@ export default function PaymentScreen() {
       const result = await verifyPaymentAndJoin(orgId || '', reference || '', {
         memberName: memberName || '',
         memberEmail: memberEmail || '',
+        inviteCode: inviteCode || '',
         photoUri: photoUri || null,
         customFieldsData: fields,
       });

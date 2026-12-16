@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useAuth } from './AuthContext';
 
 /**
  * PRICE TABLE (single source of truth for client copy — keep app, site and
@@ -60,6 +61,9 @@ function parseExpiryMs(data: any): number | null {
 }
 
 export function ProProvider({ children }: { children: React.ReactNode }) {
+  // Pro check/restore requires a signed-in JWT whose email matches the
+  // purchase email. ProProvider sits inside AuthProvider (app/_layout).
+  const accessToken = useAuth()?.accessToken ?? null;
   const [isPro, setIsPro] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [proExpiresAt, setProExpiresAt] = useState<number | null>(null);
@@ -109,7 +113,10 @@ export function ProProvider({ children }: { children: React.ReactNode }) {
         try {
           const res = await fetch(`${API_BASE}/api/paystack/verify-subscription`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+            },
             body: JSON.stringify({ email: verifyEmail, reference }),
           });
           const text = await res.text();
@@ -163,7 +170,7 @@ export function ProProvider({ children }: { children: React.ReactNode }) {
         checkInFlight.current = null;
       }
     },
-    [clearPro, persistVerifiedPro],
+    [clearPro, persistVerifiedPro, accessToken],
   );
 
   // Load cached Pro on mount, enforcing the stored expiry.

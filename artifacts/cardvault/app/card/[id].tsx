@@ -24,6 +24,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CardTypeIcon } from '@/components/CardTypeIcon';
 import { WalletCard3D } from '@/components/WalletCard3D';
 import { useCards } from '@/contexts/CardContext';
+import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
 import type { SharedCardPayload } from '@/app/share/[token]';
 import { createShareLink, revokeShareLink } from '@/lib/shareLinks';
@@ -74,6 +75,7 @@ export default function CardDetailScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { getCard, deleteCard, togglePinCard } = useCards();
+  const accessToken = useAuth()?.accessToken ?? null;
   const [localCard, setLocalCard] = useState<Card | null>(null);
   const card = getCard(id ?? '') || localCard;
   const [imageIndex, setImageIndex] = useState(0);
@@ -152,7 +154,7 @@ export default function CardDetailScreen() {
     setShareBusy(true);
     setShareError(null);
     try {
-      const created = await createShareLink(sharePayload, shareHours);
+      const created = await createShareLink(sharePayload, shareHours, accessToken);
       if (!created?.token || !created?.revokeSecret) {
         throw new Error('The server did not return a share link. Nothing was shared.');
       }
@@ -177,7 +179,7 @@ export default function CardDetailScreen() {
     setShareBusy(true);
     setShareError(null);
     try {
-      await revokeShareLink(shareLink.token, shareLink.revokeSecret);
+      await revokeShareLink(shareLink.token, shareLink.revokeSecret, accessToken);
       setShareLink(null);
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       showCustomAlert('Link Revoked', 'That share link no longer works.', [{ text: 'OK' }], { type: 'success', icon: 'checkmark-circle' });

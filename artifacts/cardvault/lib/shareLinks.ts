@@ -7,8 +7,10 @@
 // they are just short-lived and killable now.
 //
 // Server contract:
-//   POST /share-links            { payload, expiresInHours? }
+//   POST /share-links            { payload, expiresInHours? }  (JWT required)
 //                                -> { token, expiresAt, revokeSecret }
+// The payload is sender-supplied and UNVERIFIED — the server stores it
+// as-is, so recipients must not treat shared details as confirmed.
 //   GET  /share-links/:token     -> { payload, expiresAt }
 //   POST /share-links/:token/revoke { revokeSecret } -> { revoked: true }
 // The revoke route shape is the client's assumption; if the server lane
@@ -78,6 +80,11 @@ export async function createShareLink(
 ): Promise<CreatedShareLink> {
   if (payload === undefined || payload === null) {
     throw new Error('There is nothing to share, so no share link was created.');
+  }
+  if (!accessToken) {
+    throw new Error(
+      'Sign in first: creating a share link requires a signed-in account, so nothing was shared.',
+    );
   }
   if (
     expiresInHours !== undefined &&

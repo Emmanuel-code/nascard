@@ -3,7 +3,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import * as ImagePicker from 'expo-image-picker';
 import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -19,6 +19,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CustomFieldSchema, THEME_PRESETS, useOrg } from '@/contexts/OrgContext';
+import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
 import { pauseAppLock } from '@/lib/appLock';
 
@@ -27,6 +28,7 @@ export default function CreateOrgScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { createOrg } = useOrg();
+  const { accessToken, user } = useAuth();
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
 
@@ -35,7 +37,12 @@ export default function CreateOrgScreen() {
   const [category, setCategory] = useState<'school' | 'gym' | 'corporate' | 'community' | 'church' | 'event'>('school');
   const [description, setDescription] = useState('');
   const [adminName, setAdminName] = useState('');
-  const [adminEmail, setAdminEmail] = useState('');
+  const [adminEmail, setAdminEmail] = useState(user?.email || '');
+  // Session may load after mount; prefill once it does (manager email must
+  // be the signed-in email).
+  useEffect(() => {
+    if (user?.email) setAdminEmail((prev) => prev || user.email!);
+  }, [user?.email]);
   const [adminPhone, setAdminPhone] = useState('');
 
   // Step 2 State: Member Requirements & Custom Fields
@@ -167,6 +174,22 @@ export default function CreateOrgScreen() {
 
   const handleLaunchOrg = async () => {
     if (!validateStep(4)) return;
+    // Creation requires a signed-in account and the manager email must be
+    // the signed-in email (server-enforced; say so before trying).
+    if (!accessToken) {
+      Alert.alert(
+        'Sign In Required',
+        'Creating an organization requires a signed-in account, and the manager email must be the email you signed in with. Sign in first — nothing was created.',
+      );
+      return;
+    }
+    if (user?.email && user.email.trim().toLowerCase() !== adminEmail.trim().toLowerCase()) {
+      Alert.alert(
+        'Manager Email Must Match Sign-In',
+        `You are signed in as ${user.email}, so the manager email must be that address. Change the manager email or sign in with the manager account. Nothing was created.`,
+      );
+      return;
+    }
 
     setIsSubmitting(true);
     try {
@@ -217,7 +240,13 @@ export default function CreateOrgScreen() {
           try {
             const checkoutRes = await fetch(`${apiBase}/api/paystack/org-checkout`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              // Org checkout requires manager auth: PIN header and/or the
+              // signed-in JWT, with email = managerEmail.
+              headers: {
+                'Content-Type': 'application/json',
+                'x-manager-pin': managerPin,
+                ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+              },
               signal: controller.signal,
               body: JSON.stringify({
                 email: adminEmail.trim(),

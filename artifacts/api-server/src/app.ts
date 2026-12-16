@@ -36,7 +36,7 @@ app.use(
           id: req.id,
           method: req.method,
           // Path only: query strings can carry emails/tokens.
-          url: req.url?.split("?")[0],
+          url: (req.url?.split("?")[0] ?? "").replace(/\/(share-links|join)\/[^/]+/g, "/$1/[redacted]"),
         };
       },
       res(res) {
@@ -82,7 +82,7 @@ app.use(
     },
     credentials: false,
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Manager-Pin", "X-Api-Key"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Manager-Pin", "X-Api-Key", "X-Invite-Code", "Idempotency-Key"],
   }),
 );
 

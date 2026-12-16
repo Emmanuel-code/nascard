@@ -38,6 +38,11 @@ export default function MemberJoinScreen() {
   // Form State
   const [memberName, setMemberName] = useState('');
   const [memberEmail, setMemberEmail] = useState('');
+  // Invite code: echoed by getOrgDetails when the route param was the
+  // invite code. An org-id link carries no code (public DTO omits it),
+  // so the member is prompted for it below.
+  const [inviteCode, setInviteCode] = useState('');
+  const [needsInviteCode, setNeedsInviteCode] = useState(false);
   const [photoUri, setPhotoUri] = useState<string | null>(null);
   const [customFieldsData, setCustomFieldsData] = useState<Record<string, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -67,6 +72,17 @@ export default function MemberJoinScreen() {
       .then((res) => {
         if (res) {
           setOrg(res);
+          if (res.inviteCode) {
+            setInviteCode(res.inviteCode);
+            setNeedsInviteCode(false);
+          } else if (id && id.toLowerCase() !== res.id.toLowerCase()) {
+            // Route param was not the org id, so it was the invite code
+            // the server just accepted for the lookup.
+            setInviteCode(id);
+            setNeedsInviteCode(false);
+          } else {
+            setNeedsInviteCode(true);
+          }
           // initialize custom fields defaults
           const initData: Record<string, string> = {};
           res.customFields.forEach((field: any) => {
@@ -116,17 +132,26 @@ export default function MemberJoinScreen() {
       }
     }
 
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(memberEmail.trim())) {
+      Alert.alert('Email Required', 'Please enter a valid email address — it is required to claim your pass.');
+      return;
+    }
+    if (!inviteCode.trim()) {
+      Alert.alert(
+        'Invite Code Required',
+        'Enter the invite code from your organization to claim your pass. This link alone is not enough.',
+      );
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       // Paid org → initialize Paystack, navigate to payment screen
       if (org && org.membershipFee > 0) {
-        if (!memberEmail.trim()) {
-          Alert.alert('Email Required', 'Please enter your email address to process payment.');
-          setIsSubmitting(false);
-          return;
-        }
-
-        const payInit = await initializePayment(org.id, memberEmail.trim(), org.membershipFee, memberName.trim());
+        const payInit = await initializePayment(org.id, memberEmail.trim(), org.membershipFee, memberName.trim(), {
+          inviteCode: inviteCode.trim(),
+          customFieldsData,
+        });
         const authUrl = payInit.authorization_url || (payInit as any).authorizationUrl || '';
         setIsSubmitting(false);
 
@@ -138,6 +163,7 @@ export default function MemberJoinScreen() {
             reference: payInit.reference,
             memberName: memberName.trim(),
             memberEmail: memberEmail.trim(),
+            inviteCode: inviteCode.trim(),
             photoUri: photoUri || '',
             customFieldsData: JSON.stringify(customFieldsData),
           },
@@ -157,6 +183,7 @@ export default function MemberJoinScreen() {
       const result = await joinOrg(org.id, {
         memberName: memberName.trim(),
         memberEmail: memberEmail.trim(),
+        inviteCode: inviteCode.trim(),
         photoUri,
         customFieldsData,
       });
@@ -337,7 +364,7 @@ export default function MemberJoinScreen() {
 
           <View style={styles.fieldGroup}>
             <Text style={[styles.label, { color: colors.foreground }]}>
-              Email Address{org?.membershipFee && org.membershipFee > 0 ? ' * (Required for payment)' : ' (Optional)'}
+              Email Address *
             </Text>
             <TextInput
               style={[styles.input, { backgroundColor: colors.secondary, color: colors.foreground, borderColor: colors.border }]}
@@ -350,6 +377,25 @@ export default function MemberJoinScreen() {
               autoCorrect={false}
             />
           </View>
+
+          {needsInviteCode ? (
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.label, { color: colors.foreground }]}>Invite Code *</Text>
+              <TextInput
+                style={[styles.input, { backgroundColor: colors.secondary, color: colors.foreground, borderColor: colors.border }]}
+                placeholder="Enter the invite code from your organization"
+                placeholderTextColor={colors.mutedForeground}
+                value={inviteCode}
+                onChangeText={setInviteCode}
+                autoCapitalize="characters"
+                autoCorrect={false}
+                accessibilityLabel="Organization invite code"
+              />
+              <Text style={{ fontSize: 12, fontFamily: 'Inter_400Regular', color: colors.mutedForeground }}>
+                This link opened the organization, but claiming a pass needs its invite code.
+              </Text>
+            </View>
+          ) : null}
 
           {/* Dynamic Required Fields */}
           {org?.customFields && org.customFields.length > 0 ? (

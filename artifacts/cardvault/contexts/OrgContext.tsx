@@ -59,7 +59,32 @@ async function readJsonSafe(res: Response): Promise<any> {
   }
 }
 
-const TIER_RANK: Record<string, number> = { starter: 0, pro: 1, enterprise: 2 };
+export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * Merge a server org DTO over the copy this device manages.
+ * The server is the authority for tier/memberLimit (no local ratchet: a
+ * downgrade or expiry on the server must show here), while manager-only
+ * fields the public DTO omits (invite code, bank/payout details, manager
+ * identity, locally stored PIN) are preserved from the local copy when
+ * the server does not send them.
+ */
+export function mergeServerOrg(local: Organization | undefined, server: Organization): Organization {
+  if (!local) return server;
+  return {
+    ...local,
+    ...server,
+    tier: server.tier ?? local.tier,
+    memberLimit: server.memberLimit ?? local.memberLimit,
+    inviteCode: server.inviteCode || local.inviteCode,
+    managerPin: local.managerPin || server.managerPin,
+    managerEmail: server.managerEmail || local.managerEmail,
+    managerName: server.managerName || local.managerName,
+    payoutBankDetails: server.payoutBankDetails || local.payoutBankDetails,
+    payoutHistory: server.payoutHistory || local.payoutHistory,
+    coAdmins: server.coAdmins || local.coAdmins,
+  };
+}
 
 function notAvailable(feature: string): Error {
   return new Error(
@@ -76,13 +101,26 @@ interface OrgContextValue {
     orgId: string,
     memberData: {
       memberName: string;
-      memberEmail?: string;
+      memberEmail: string;
+      inviteCode: string;
       customFieldsData: Record<string, string>;
       photoUri?: string | null;
     },
   ) => Promise<{ card: Card; member: OrgMember; organization: Organization }>;
+  /** Throws on server/network failure — never returns a stale cache as live. */
   getOrgMembers: (orgId: string) => Promise<OrgMember[]>;
-  bulkAddOrgMembers: (orgId: string, newMembers: OrgMember[]) => Promise<void>;
+  /**
+   * Returns the members the SERVER created/kept (it dedupes). For a paid
+   * org the caller must first confirm these are complimentary passes
+   * (confirmComp) — the server rejects the import without it.
+   */
+  bulkAddOrgMembers: (
+    orgId: string,
+    newMembers: OrgMember[],
+    options?: { confirmComp?: boolean },
+  ) => Promise<OrgMember[]>;
+  /** Rotate the invite code (manager auth). Old code/links stop working. */
+  rotateInviteCode: (orgId: string) => Promise<Organization>;
   verifyMemberQR: (
     token: string,
     orgId?: string,
@@ -105,11 +143,12 @@ interface OrgContextValue {
     email: string,
     amount: number,
     memberName?: string,
+    options?: { inviteCode: string; customFieldsData?: Record<string, string> },
   ) => Promise<{ authorization_url: string; reference: string; access_code: string }>;
   verifyPaymentAndJoin: (
     orgId: string,
     reference: string,
-    memberData: { memberName: string; memberEmail?: string; customFieldsData: Record<string, string>; photoUri?: string | null },
+    memberData: { memberName: string; memberEmail?: string; inviteCode?: string; customFieldsData: Record<string, string>; photoUri?: string | null },
   ) => Promise<{ card: Card; member: OrgMember; organization: Organization }>;
   requestWithdrawal: (
     orgId: string,
@@ -126,7 +165,9 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
   const { addCard } = useCards();
   // Optional: OrgProvider may render outside AuthProvider in some trees, in
   // which case useAuth returns the empty default and there is no token.
-  const accessToken = useAuth()?.accessToken ?? null;
+  const auth = useAuth();
+  const accessToken = auth?.accessToken ?? null;
+  const authEmail = auth?.user?.email?.trim().toLowerCase() || null;
 
   // Manager authorization, staged dual-accept: send the Supabase session
   // token as Authorization: Bearer when signed in, ALONGSIDE the manager PIN
@@ -152,8 +193,8 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     try {
       // Migration: merge legacy '@cardo:' and unified '@nascard:' copies.
       // The unified copy wins field-by-field (the payment screen wrote paid
-      // upgrades there), except tier/memberLimit keep the higher value so a
-      // paid upgrade can never be downgraded by a stale copy.
+      // upgrades there). No tier ratchet: the server refresh below is the
+      // authority for tier, including downgrades.
       const [rawNew, rawLegacy] = await Promise.all([
         AsyncStorage.getItem(MANAGED_ORGS_KEY),
         AsyncStorage.getItem(MANAGED_ORGS_KEY_LEGACY),
@@ -173,15 +214,11 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         if (!prev) {
           byId.set(org.id, org);
         } else {
-          const keepTier =
-            (TIER_RANK[prev.tier || 'starter'] ?? 0) > (TIER_RANK[org.tier || 'starter'] ?? 0)
-              ? prev.tier
-              : org.tier;
           byId.set(org.id, {
             ...prev,
             ...org,
-            tier: keepTier,
-            memberLimit: Math.max(prev.memberLimit || 0, org.memberLimit || 0) || org.memberLimit,
+            inviteCode: org.inviteCode || prev.inviteCode,
+            payoutBankDetails: org.payoutBankDetails || prev.payoutBankDetails,
             managerPin: org.managerPin || prev.managerPin,
           });
         }
@@ -202,19 +239,9 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
             localOrgs = localOrgs.map((local) => {
               const server = serverById.get(local.id);
               if (!server) return local;
-              const keepTier =
-                (TIER_RANK[local.tier || 'starter'] ?? 0) > (TIER_RANK[server.tier || 'starter'] ?? 0)
-                  ? local.tier
-                  : server.tier;
-              return {
-                ...local,
-                ...server,
-                tier: keepTier,
-                memberLimit:
-                  Math.max(local.memberLimit || 0, server.memberLimit || 0) || server.memberLimit,
-                // Server DTOs must not carry the PIN; keep the local copy.
-                managerPin: local.managerPin || server.managerPin,
-              };
+              // Server tier wins outright (no ratchet); manager-only
+              // fields the DTO omits are preserved from the local copy.
+              return mergeServerOrg(local, server);
             });
           }
         } catch (err) {
@@ -249,7 +276,23 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       // cannot join it, and announcing it as "live" is false.
       // Paid tiers are never granted at creation either — every org starts
       // on Starter and is upgraded only after a verified payment.
-      const payload = { ...data, tier: 'starter' as const, memberLimit: 25 };
+      // Creation requires a signed-in account whose email is the manager
+      // email; surface that here instead of a bare server refusal.
+      if (!accessToken) {
+        throw new Error(
+          'Sign in first: creating an organization requires a signed-in account, and the manager email must be the email you signed in with. Nothing was created.',
+        );
+      }
+      const managerEmail = (data.managerEmail || '').trim().toLowerCase();
+      if (!EMAIL_RE.test(managerEmail)) {
+        throw new Error('Enter a valid manager email. Nothing was created.');
+      }
+      if (authEmail && authEmail !== managerEmail) {
+        throw new Error(
+          `You are signed in as ${authEmail}, so the manager email must be that address. Change the manager email or sign in with the manager account. Nothing was created.`,
+        );
+      }
+      const payload = { ...data, managerEmail, tier: 'starter' as const, memberLimit: 25 };
       const res = await fetchWithTimeout(`${API_BASE_URL}/organizations`, {
         method: 'POST',
         // Bearer lets the server bind the org to the signed-in manager.
@@ -272,23 +315,24 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       await saveManagedOrgs(updated);
       return created;
     },
-    [managedOrgs, saveManagedOrgs, authHeaders],
+    [managedOrgs, saveManagedOrgs, authHeaders, accessToken, authEmail],
   );
 
   const getOrgDetails = useCallback(
     async (idOrInvite: string): Promise<Organization | null> => {
       try {
+        // Bearer: the manager/creator DTO carries the invite code; the
+        // public DTO does not. Fetching BY invite code echoes it back so
+        // the join screen can pass it to join/payment.
         const res = await fetchWithTimeout(
           `${API_BASE_URL}/organizations/${encodeURIComponent(idOrInvite)}`,
+          { headers: { ...authHeaders() } },
         );
         if (res.ok) {
           const json = await readJsonSafe(res);
           if (json?.organization) {
             const local = managedOrgs.find((o) => o.id === json.organization.id);
-            return {
-              ...json.organization,
-              managerPin: local?.managerPin || json.organization.managerPin,
-            };
+            return mergeServerOrg(local, json.organization);
           }
         }
         if (res.status === 404) return null;
@@ -304,7 +348,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       );
       return local || null;
     },
-    [managedOrgs],
+    [managedOrgs, authHeaders],
   );
 
   const getLocalOrgMembers = useCallback(async (orgId: string): Promise<OrgMember[]> => {
@@ -323,28 +367,74 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const bulkAddOrgMembers = useCallback(
-    async (orgId: string, newMembers: OrgMember[]) => {
+    async (
+      orgId: string,
+      newMembers: OrgMember[],
+      options?: { confirmComp?: boolean },
+    ): Promise<OrgMember[]> => {
       // Server first: members only exist once the server accepts them.
       // Saving locally and syncing "in the background" announced passes
-      // that no scanner could ever verify.
+      // that no scanner could ever verify. The server dedupes and returns
+      // the members it actually kept — only those are cached/shown, never
+      // the client-invented rows (their ids/tokens do not exist server-side).
+      // Never send a client-minted verificationToken.
+      const payloadMembers = newMembers.map(({ verificationToken: _drop, ...m }) => m);
       const res = await fetchWithTimeout(`${API_BASE_URL}/organizations/${orgId}/members/bulk`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId) },
-        body: JSON.stringify({ members: newMembers }),
+        body: JSON.stringify({
+          members: payloadMembers,
+          // Paid org: importing grants complimentary passes; the manager
+          // confirmed that in the UI before this call.
+          ...(options?.confirmComp ? { confirmComp: true, compConfirmed: true } : {}),
+        }),
       });
+      const json = await readJsonSafe(res);
       if (!res.ok) {
-        const json = await readJsonSafe(res);
         throw new Error(
           json?.error || 'The server did not accept the member import, so no passes were issued.',
         );
       }
-
+      const serverMembers: OrgMember[] | null = Array.isArray(json?.members)
+        ? json.members
+        : Array.isArray(json?.importedMembers)
+          ? json.importedMembers
+          : Array.isArray(json?.createdMembers)
+            ? json.createdMembers
+            : null;
+      if (!serverMembers) {
+        throw new Error(
+          'The server accepted the import but did not return the imported members, so this device cannot show them yet. Refresh the roster to see who was added — do not import again.',
+        );
+      }
       const existing = await getLocalOrgMembers(orgId);
-      const existingMap = new Map(existing.map((m) => [m.id, m]));
-      newMembers.forEach((m) => existingMap.set(m.id, m));
-      await saveLocalOrgMembers(orgId, Array.from(existingMap.values()));
+      const byId = new Map(existing.map((m) => [m.id, m]));
+      serverMembers.forEach((m) => byId.set(m.id, m));
+      await saveLocalOrgMembers(orgId, Array.from(byId.values()));
+      return serverMembers;
     },
     [getLocalOrgMembers, saveLocalOrgMembers, managerHeaders],
+  );
+
+  const rotateInviteCode = useCallback(
+    async (orgId: string): Promise<Organization> => {
+      const res = await fetchWithTimeout(
+        `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/invite/rotate`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId) }, body: '{}' },
+      );
+      const json = await readJsonSafe(res);
+      if (!res.ok || !json?.organization?.inviteCode) {
+        throw new Error(
+          json?.error ||
+            'The invite code could not be rotated, so the current code is still the valid one. Please try again.',
+        );
+      }
+      const local = managedOrgs.find((o) => o.id === orgId);
+      const merged = mergeServerOrg(local, json.organization);
+      await saveManagedOrgs(managedOrgs.map((o) => (o.id === orgId ? merged : o)));
+      return merged;
+    },
+    [managedOrgs, managerHeaders, saveManagedOrgs],
   );
 
   const joinOrg = useCallback(
@@ -352,11 +442,22 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       orgId: string,
       memberData: {
         memberName: string;
-        memberEmail?: string;
+        memberEmail: string;
+        inviteCode: string;
         customFieldsData: Record<string, string>;
         photoUri?: string | null;
       },
     ) => {
+      // The server requires the invite code and a valid member email;
+      // an org id alone is not enough to join.
+      if (!memberData.inviteCode?.trim()) {
+        throw new Error(
+          'Enter the invite code from your organization to claim your pass. No pass was issued.',
+        );
+      }
+      if (!EMAIL_RE.test((memberData.memberEmail || '').trim())) {
+        throw new Error('Enter a valid email address to claim your pass. No pass was issued.');
+      }
       // A pass is only issued by the server for a real organization.
       // Never mint a local "official" pass offline, for a demo org, or for
       // an org the server does not know — scanners cannot verify it.
@@ -368,7 +469,11 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       const res = await fetchWithTimeout(`${API_BASE_URL}/organizations/${orgId}/join`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(memberData),
+        body: JSON.stringify({
+          ...memberData,
+          memberEmail: memberData.memberEmail.trim().toLowerCase(),
+          inviteCode: memberData.inviteCode.trim(),
+        }),
       });
       const json = await readJsonSafe(res);
       if (!res.ok || !json?.issuedCard || !json?.member || !json?.organization) {
@@ -394,46 +499,49 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
   );
 
   const getOrgMembers = useCallback(async (orgId: string): Promise<OrgMember[]> => {
-    let members: OrgMember[] = [];
-    try {
-      const res = await fetchWithTimeout(`${API_BASE_URL}/organizations/${orgId}/members`, {
-        headers: { ...managerHeaders(orgId) },
-      });
-      if (res.ok) {
-        const json = await res.json();
-        members = json.members || [];
-      }
-    } catch (err) {
-      console.warn('Failed to fetch org members from server, loading local cache:', err);
+    // Honest failure: a stale local cache must never be presented as the
+    // live roster (revoked members would look active). Throw and let the
+    // screen say the roster could not be loaded/refreshed.
+    const res = await fetchWithTimeout(`${API_BASE_URL}/organizations/${orgId}/members`, {
+      headers: { ...managerHeaders(orgId) },
+    });
+    const json = await readJsonSafe(res);
+    if (!res.ok || !Array.isArray(json?.members)) {
+      throw new Error(
+        json?.error ||
+          'The member roster could not be loaded from the server, so it is not shown as up to date. Please try again.',
+      );
     }
-
-    // Merge with locally stored members
-    const local = await getLocalOrgMembers(orgId);
-    if (local.length > 0) {
-      const map = new Map(local.map((m) => [m.id, m]));
-      members.forEach((m) => map.set(m.id, m));
-      members = Array.from(map.values());
-    }
-
-    // Cache updated list
+    const members: OrgMember[] = json.members;
+    // Server list is the truth; replace the cache with it as-is.
     await saveLocalOrgMembers(orgId, members);
     return members;
-  }, [getLocalOrgMembers, saveLocalOrgMembers, managerHeaders]);
+  }, [saveLocalOrgMembers, managerHeaders]);
 
   const verifyMemberQR = useCallback(
     async (token: string, orgId?: string) => {
-      // Verification is decided by the server only. The old offline
-      // fallbacks accepted name/ID substrings, unsigned JSON payloads and
-      // (in dev) almost any string — a forged QR must never grant access.
+      // Verification is decided by the server only, and only for a
+      // specific organization with manager authorization — there is no
+      // global verify. The old offline fallbacks accepted name/ID
+      // substrings and unsigned JSON payloads; a forged QR must never
+      // grant access.
+      if (!orgId) {
+        return {
+          valid: false,
+          reason: 'ORG_REQUIRED',
+          message:
+            'Choose the organization first (open the scanner from that organization\'s dashboard). Do not grant access.',
+        };
+      }
       try {
-        const targetUrl = orgId
-          ? `${API_BASE_URL}/organizations/${orgId}/verify`
-          : `${API_BASE_URL}/organizations/global/verify`;
-        const res = await fetchWithTimeout(targetUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...(orgId ? managerHeaders(orgId) : {}) },
-          body: JSON.stringify({ token }),
-        });
+        const res = await fetchWithTimeout(
+          `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/verify`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...managerHeaders(orgId) },
+            body: JSON.stringify({ token }),
+          },
+        );
         const json = await readJsonSafe(res);
         if (res.ok && json && typeof json.valid === 'boolean') {
           return json;
@@ -518,14 +626,29 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     email: string,
     amount: number,
     memberName?: string,
+    options?: { inviteCode: string; customFieldsData?: Record<string, string> },
   ) => {
+    // Member payment initialize requires the invite code and a valid
+    // member email, same as join.
+    if (!options?.inviteCode?.trim()) {
+      throw new Error(
+        'Enter the invite code from your organization before paying. No charge was made.',
+      );
+    }
+    const memberEmail = (email || '').trim().toLowerCase();
+    if (!EMAIL_RE.test(memberEmail)) {
+      throw new Error('Enter a valid email address before paying. No charge was made.');
+    }
     const res = await fetchWithTimeout(`${API_BASE_URL}/organizations/${orgId}/payment/initialize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        email,
+        email: memberEmail,
+        memberEmail,
         amount,
-        memberName: memberName || email,
+        memberName: memberName || memberEmail,
+        inviteCode: options.inviteCode.trim(),
+        customFieldsData: options.customFieldsData || {},
         callbackUrl: 'nascard://payment/success',
       }),
     });
@@ -551,6 +674,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     memberData: {
       memberName: string;
       memberEmail?: string;
+      inviteCode?: string;
       customFieldsData: Record<string, string>;
       photoUri?: string | null;
     },
@@ -642,6 +766,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         joinOrg,
         getOrgMembers,
         bulkAddOrgMembers,
+        rotateInviteCode,
         verifyMemberQR,
         revokeMember,
         bulkExpireOrgMembers,
