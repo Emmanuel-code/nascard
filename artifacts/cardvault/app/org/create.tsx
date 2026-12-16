@@ -8,6 +8,7 @@ import {
   ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -18,10 +19,46 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CustomFieldSchema, THEME_PRESETS, useOrg } from '@/contexts/OrgContext';
+import { CustomFieldSchema, savePendingPayment, THEME_PRESETS, useOrg } from '@/contexts/OrgContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
 import { pauseAppLock } from '@/lib/appLock';
+
+/**
+ * 6-digit manager PIN from a CSPRNG (expo-crypto). Math.random is only a
+ * last-resort fallback if the native crypto module is unavailable in this
+ * build — PINs guard manager actions, so predictable generation is not
+ * acceptable when a secure source exists.
+ */
+async function generateManagerPin(): Promise<string> {
+  try {
+    const Crypto = await import('expo-crypto');
+    // Rejection sampling so every PIN in [100000, 999999] is equally likely.
+    const range = 900000;
+    const limit = Math.floor(0x100000000 / range) * range;
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const bytes = await Crypto.getRandomBytesAsync(4);
+      const value =
+        ((bytes[0]! << 24) >>> 0) + (bytes[1]! << 16) + (bytes[2]! << 8) + bytes[3]!;
+      if (value < limit) return String(100000 + (value % range));
+    }
+    throw new Error('Could not draw an unbiased PIN');
+  } catch (err) {
+    console.warn('expo-crypto unavailable for manager PIN; falling back to Math.random:', err);
+    return String(Math.floor(100000 + Math.random() * 900000));
+  }
+}
+
+interface CreatedNotice {
+  title: string;
+  message: string;
+  pin: string;
+  inviteCode?: string;
+  primaryLabel: string;
+  onPrimary: () => void;
+  secondaryLabel?: string;
+  onSecondary?: () => void;
+}
 
 export default function CreateOrgScreen() {
   const colors = useColors();
@@ -65,8 +102,12 @@ export default function CreateOrgScreen() {
   const [feeInterval, setFeeInterval] = useState<'free' | 'one_time' | 'monthly' | 'yearly'>('free');
   const [orgTier, setOrgTier] = useState<'starter' | 'pro' | 'enterprise'>('starter');
   const [planBillingCycle, setPlanBillingCycle] = useState<'monthly' | 'yearly'>('monthly');
-  const [orgCountry, setOrgCountry] = useState('GH'); // default Ghana
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Post-creation notice shown as a modal (not a dismissible alert) so the
+  // manager PIN can be copied/saved before continuing.
+  const [createdNotice, setCreatedNotice] = useState<CreatedNotice | null>(null);
+  const [pinCopied, setPinCopied] = useState(false);
+  const [inviteCopied, setInviteCopied] = useState(false);
 
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
   const bottomPad = Platform.OS === 'web' ? 34 : Math.max(insets.bottom, 20);
@@ -180,6 +221,14 @@ export default function CreateOrgScreen() {
       Alert.alert(
         'Sign In Required',
         'Creating an organization requires a signed-in account, and the manager email must be the email you signed in with. Sign in first — nothing was created.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Sign In',
+            onPress: () =>
+              router.push({ pathname: '/auth', params: { returnTo: '/org/create' } } as any),
+          },
+        ],
       );
       return;
     }
@@ -187,6 +236,15 @@ export default function CreateOrgScreen() {
       Alert.alert(
         'Manager Email Must Match Sign-In',
         `You are signed in as ${user.email}, so the manager email must be that address. Change the manager email or sign in with the manager account. Nothing was created.`,
+        [
+          { text: 'Use My Sign-In Email', onPress: () => setAdminEmail(user.email!) },
+          {
+            text: 'Switch Account',
+            onPress: () =>
+              router.push({ pathname: '/auth', params: { returnTo: '/org/create' } } as any),
+          },
+          { text: 'Cancel', style: 'cancel' },
+        ],
       );
       return;
     }
@@ -196,7 +254,7 @@ export default function CreateOrgScreen() {
       const feeNum = parseFloat(membershipFee) || 0;
       // Manager PIN chosen here (never a shared default). It is stored on
       // this device and shown once below so the manager can save it.
-      const managerPin = String(Math.floor(100000 + Math.random() * 900000));
+      const managerPin = await generateManagerPin();
       const created = await createOrg({
         name: name.trim(),
         category,
@@ -218,11 +276,16 @@ export default function CreateOrgScreen() {
         membershipFee: feeNum,
         membershipFeeInterval: feeNum === 0 ? 'free' : (feeInterval as any),
         membershipFeeDescription: feeNum > 0 ? `${feeInterval} membership fee` : 'Free Membership',
-        country: orgCountry,
-        currency: orgCountry === 'NG' ? 'NGN' : orgCountry === 'US' ? 'USD' : orgCountry === 'GB' ? 'GBP' : 'GHS',
+        // Org fees are charged in Ghana cedis only (Paystack GHS).
+        // Do not promise NGN/USD/GBP charging the server cannot do.
+        country: 'GH',
+        currency: 'GHS',
       });
 
-      const pinNotice = `\n\nManager PIN: ${managerPin}\nSave this PIN now — you need it for payouts and manager actions. It will not be shown again.`;
+      // The PIN is presented in a copyable modal below, not buried in a
+      // dismissible alert.
+      setPinCopied(false);
+      setInviteCopied(false);
 
       if (orgTier !== 'starter') {
         // Server price table: Pro GH₵149/mo or GH₵1,430/yr;
@@ -270,59 +333,60 @@ export default function CreateOrgScreen() {
 
         if (!checkoutData?.authorizationUrl || !checkoutData?.reference) {
           // Org exists on Starter; the paid plan is NOT active. Say so.
-          Alert.alert(
-            'Organization Created on Starter',
-            `${created.name} is live on the free Starter plan. The ${orgTier} plan was not activated because payment did not start${checkoutError ? `: ${checkoutError}` : '.'} You can upgrade later from the manager dashboard — you have not been charged.${pinNotice}`,
-            [
-              {
-                text: 'Open Manager Dashboard',
-                onPress: () => router.replace(`/org/manage/${created.id}` as any),
-              },
-            ],
-          );
+          setCreatedNotice({
+            title: 'Organization Created on Starter',
+            message: `${created.name} is live on the free Starter plan. The ${orgTier} plan was not activated because payment did not start${checkoutError ? `: ${checkoutError}` : '.'} You can upgrade later from the manager dashboard — you have not been charged.`,
+            pin: managerPin,
+            inviteCode: created.inviteCode,
+            primaryLabel: 'Open Manager Dashboard',
+            onPrimary: () => router.replace(`/org/manage/${created.id}` as any),
+          });
           return;
         }
 
-        Alert.alert(
-          'Organization Created',
-          `${created.name} is live on Starter. Continue to payment to activate the ${orgTier} plan.${pinNotice}`,
-          [
-            {
-              text: 'Continue to Payment',
-              onPress: () =>
-                router.push({
-                  pathname: '/org/payment',
-                  params: {
-                    orgId: `org_plan_${created.id}`,
-                    orgTier,
-                    billingCycle: planBillingCycle,
-                    authorizationUrl: checkoutData.authorizationUrl,
-                    reference: checkoutData.reference,
-                    memberName: `${name.trim()} (${orgTier.toUpperCase()} Plan)`,
-                    memberEmail: adminEmail.trim(),
-                  },
-                } as any),
-            },
-            {
-              text: 'Pay Later',
-              style: 'cancel',
-              onPress: () => router.replace(`/org/manage/${created.id}` as any),
-            },
-          ],
-        );
+        // Persist the pending plan payment before checkout opens.
+        await savePendingPayment({
+          reference: checkoutData.reference,
+          orgId: created.id,
+          email: adminEmail.trim().toLowerCase(),
+          kind: 'org_plan',
+          amount,
+          createdAt: new Date().toISOString(),
+        });
+        setCreatedNotice({
+          title: 'Organization Created',
+          message: `${created.name} is live on Starter. Continue to payment of GH₵${amount.toLocaleString()} (charged in GHS) to activate the ${orgTier} plan. Save your manager PIN below first.`,
+          pin: managerPin,
+          inviteCode: created.inviteCode,
+          primaryLabel: `Continue to Payment · GH₵${amount.toLocaleString()}`,
+          onPrimary: () =>
+            router.push({
+              pathname: '/org/payment',
+              params: {
+                orgId: `org_plan_${created.id}`,
+                orgTier,
+                billingCycle: planBillingCycle,
+                authorizationUrl: checkoutData.authorizationUrl,
+                reference: checkoutData.reference,
+                amount: String(amount),
+                memberName: `${name.trim()} (${orgTier.toUpperCase()} Plan)`,
+                memberEmail: adminEmail.trim(),
+              },
+            } as any),
+          secondaryLabel: 'Pay Later',
+          onSecondary: () => router.replace(`/org/manage/${created.id}` as any),
+        });
         return;
       }
 
-      Alert.alert(
-        '🎉 Organization Launched!',
-        `Your Pass Creator Studio is live on the Starter plan!\n\nInvite Code: ${created.inviteCode}${pinNotice}`,
-        [
-          {
-            text: 'Open Manager Dashboard',
-            onPress: () => router.replace(`/org/manage/${created.id}` as any),
-          },
-        ],
-      );
+      setCreatedNotice({
+        title: '🎉 Organization Launched!',
+        message: 'Your Pass Creator Studio is live on the Starter plan! Save your manager PIN below — you need it for payouts and manager actions.',
+        pin: managerPin,
+        inviteCode: created.inviteCode,
+        primaryLabel: 'Open Manager Dashboard',
+        onPrimary: () => router.replace(`/org/manage/${created.id}` as any),
+      });
     } catch (err: any) {
       Alert.alert(
         'Organization Not Launched',
@@ -464,6 +528,50 @@ export default function CreateOrgScreen() {
         {step === 1 && (
           <View style={styles.stepContainer}>
             <Text style={[styles.stepTitle, { color: colors.foreground }]}>1. Organization Profile</Text>
+
+            {user ? (
+              <View style={[styles.settingRow, { backgroundColor: colors.card, borderColor: colors.border }]}>
+                <Ionicons name="person-circle" size={22} color={colors.primary} />
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.settingTitle, { color: colors.foreground }]} numberOfLines={1}>
+                    Signed in as {user.email}
+                  </Text>
+                  <Text style={[styles.settingSub, { color: colors.mutedForeground }]}>
+                    The manager email must be this address.
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  onPress={() => router.push({ pathname: '/auth', params: { returnTo: '/org/create' } } as any)}
+                  accessibilityLabel="Switch account"
+                  accessibilityRole="button"
+                >
+                  <Text style={{ color: colors.primary, fontFamily: 'Inter_600SemiBold', fontSize: 13 }}>
+                    Switch
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <View style={[styles.settingRow, { backgroundColor: colors.card, borderColor: colors.primary }]}>
+                <Ionicons name="person-circle-outline" size={22} color={colors.primary} />
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.settingTitle, { color: colors.foreground }]}>Sign in required</Text>
+                  <Text style={[styles.settingSub, { color: colors.mutedForeground }]}>
+                    Creating an organization requires an account, so you can manage it again on any
+                    device.
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  onPress={() => router.push({ pathname: '/auth', params: { returnTo: '/org/create' } } as any)}
+                  accessibilityLabel="Sign in or create account"
+                  accessibilityRole="button"
+                  style={{ backgroundColor: colors.primary, paddingHorizontal: 14, paddingVertical: 9, borderRadius: 10 }}
+                >
+                  <Text style={{ color: colors.primaryForeground, fontFamily: 'Inter_700Bold', fontSize: 13 }}>
+                    Sign In
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
 
             <View style={styles.catGrid}>
               {[
@@ -744,7 +852,8 @@ export default function CreateOrgScreen() {
             <View style={[styles.addFieldCard, { backgroundColor: colors.card, borderColor: colors.border, marginBottom: 16 }]}>
               <Text style={[styles.addFieldTitle, { color: colors.foreground }]}>💳 Member Dues & Pass Duration</Text>
               <Text style={{ fontSize: 12, fontFamily: 'Inter_400Regular', color: colors.mutedForeground, marginBottom: 10 }}>
-                Set what members pay to join and how long their digital pass stays active.
+                Set what members pay to join and how long their digital pass stays active. Fees are
+                charged in Ghana cedis (GH₵ / GHS) via Paystack.
               </Text>
 
               <View style={{ gap: 10 }}>
@@ -885,6 +994,136 @@ export default function CreateOrgScreen() {
           </View>
         )}
       </ScrollView>
+
+      {/* Created notice: PIN/invite with copy affordances. Not dismissible
+          by tapping outside — the manager must choose where to go next. */}
+      <Modal
+        visible={!!createdNotice}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {}}
+      >
+        <View style={styles.noticeOverlay}>
+          <View style={[styles.noticeCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <Text style={[styles.noticeTitle, { color: colors.foreground }]}>
+              {createdNotice?.title}
+            </Text>
+            <Text style={[styles.noticeMessage, { color: colors.mutedForeground }]}>
+              {createdNotice?.message}
+            </Text>
+
+            <View style={[styles.noticeSecretBox, { backgroundColor: colors.background, borderColor: colors.border }]}>
+              <Text style={[styles.noticeSecretLabel, { color: colors.mutedForeground }]}>
+                MANAGER PIN — SAVE IT NOW
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Text
+                  selectable
+                  style={[styles.noticeSecretValue, { color: colors.foreground }]}
+                >
+                  {createdNotice?.pin}
+                </Text>
+                <TouchableOpacity
+                  onPress={async () => {
+                    if (!createdNotice) return;
+                    try {
+                      const Clipboard = await import('expo-clipboard');
+                      await Clipboard.setStringAsync(createdNotice.pin);
+                      setPinCopied(true);
+                    } catch {}
+                  }}
+                  accessibilityLabel="Copy manager PIN"
+                  accessibilityRole="button"
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 6 }}
+                >
+                  <Ionicons
+                    name={pinCopied ? 'checkmark' : 'copy-outline'}
+                    size={18}
+                    color={colors.primary}
+                  />
+                  <Text style={{ color: colors.primary, fontFamily: 'Inter_600SemiBold', fontSize: 13 }}>
+                    {pinCopied ? 'Copied' : 'Copy PIN'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+              <Text style={[styles.noticeSecretHint, { color: colors.mutedForeground }]}>
+                You need this PIN for payouts and manager actions. It will not be shown again —
+                copy it somewhere safe before continuing.
+              </Text>
+            </View>
+
+            {createdNotice?.inviteCode ? (
+              <View style={[styles.noticeSecretBox, { backgroundColor: colors.background, borderColor: colors.border }]}>
+                <Text style={[styles.noticeSecretLabel, { color: colors.mutedForeground }]}>
+                  INVITE CODE
+                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <Text
+                    selectable
+                    style={[styles.noticeSecretValue, { color: colors.foreground, fontSize: 18 }]}
+                  >
+                    {createdNotice.inviteCode}
+                  </Text>
+                  <TouchableOpacity
+                    onPress={async () => {
+                      if (!createdNotice?.inviteCode) return;
+                      try {
+                        const Clipboard = await import('expo-clipboard');
+                        await Clipboard.setStringAsync(createdNotice.inviteCode);
+                        setInviteCopied(true);
+                      } catch {}
+                    }}
+                    accessibilityLabel="Copy invite code"
+                    accessibilityRole="button"
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 6 }}
+                  >
+                    <Ionicons
+                      name={inviteCopied ? 'checkmark' : 'copy-outline'}
+                      size={18}
+                      color={colors.primary}
+                    />
+                    <Text style={{ color: colors.primary, fontFamily: 'Inter_600SemiBold', fontSize: 13 }}>
+                      {inviteCopied ? 'Copied' : 'Copy'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : null}
+
+            <TouchableOpacity
+              style={[styles.launchBtn, { backgroundColor: colors.primary }]}
+              accessibilityLabel={createdNotice?.primaryLabel}
+              accessibilityRole="button"
+              onPress={() => {
+                const notice = createdNotice;
+                setCreatedNotice(null);
+                notice?.onPrimary();
+              }}
+            >
+              <Text style={[styles.launchBtnText, { color: colors.primaryForeground }]}>
+                {createdNotice?.primaryLabel}
+              </Text>
+            </TouchableOpacity>
+
+            {createdNotice?.secondaryLabel ? (
+              <TouchableOpacity
+                style={[styles.noticeSecondaryBtn, { borderColor: colors.border }]}
+                accessibilityLabel={createdNotice.secondaryLabel}
+                accessibilityRole="button"
+                onPress={() => {
+                  const notice = createdNotice;
+                  setCreatedNotice(null);
+                  notice?.onSecondary?.();
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontFamily: 'Inter_600SemiBold', fontSize: 15 }}>
+                  {createdNotice.secondaryLabel}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -987,4 +1226,25 @@ const styles = StyleSheet.create({
   nextBtnText: { fontSize: 15, fontFamily: 'Inter_700Bold' },
   launchBtn: { height: 54, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginTop: 10 },
   launchBtnText: { fontSize: 16, fontFamily: 'Inter_700Bold' },
+  noticeOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  noticeCard: { width: '100%', maxWidth: 480, borderRadius: 18, borderWidth: 1, padding: 20, gap: 12 },
+  noticeTitle: { fontSize: 19, fontFamily: 'Inter_700Bold' },
+  noticeMessage: { fontSize: 13, fontFamily: 'Inter_400Regular', lineHeight: 19 },
+  noticeSecretBox: { borderRadius: 12, borderWidth: 1, padding: 14, gap: 6 },
+  noticeSecretLabel: { fontSize: 10, fontFamily: 'Inter_700Bold', letterSpacing: 0.8 },
+  noticeSecretValue: { fontSize: 28, fontFamily: 'Inter_700Bold', letterSpacing: 4 },
+  noticeSecretHint: { fontSize: 11, fontFamily: 'Inter_400Regular', lineHeight: 15 },
+  noticeSecondaryBtn: {
+    height: 48,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
 });

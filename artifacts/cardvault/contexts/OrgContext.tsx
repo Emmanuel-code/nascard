@@ -61,6 +61,109 @@ async function readJsonSafe(res: Response): Promise<any> {
 
 export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// ── Pending payment recovery ────────────────────────────────────────────────
+// Persisted BEFORE the Paystack checkout opens. If the app is killed, the
+// WebView dies, or verification never runs, the join/payment screens can
+// offer recovery with this reference instead of the member paying twice.
+export const PENDING_PAYMENT_KEY = '@nascard:pending_payment';
+
+export interface PendingPayment {
+  reference: string;
+  // Member payments: the organization id. Org-plan upgrades: the org id
+  // (without the org_plan_ route prefix). Pro: 'pro_pass'.
+  orgId: string;
+  email: string;
+  kind: 'member' | 'org_plan' | 'pro';
+  memberName?: string;
+  inviteCode?: string;
+  amount?: number;
+  createdAt: string;
+}
+
+export async function savePendingPayment(pending: PendingPayment): Promise<void> {
+  try {
+    await AsyncStorage.setItem(PENDING_PAYMENT_KEY, JSON.stringify(pending));
+  } catch (err) {
+    console.warn('Could not persist pending payment reference:', err);
+  }
+}
+
+export async function getPendingPayment(): Promise<PendingPayment | null> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_PAYMENT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.reference || !parsed?.orgId) return null;
+    return parsed as PendingPayment;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearPendingPayment(reference?: string): Promise<void> {
+  try {
+    if (reference) {
+      const current = await getPendingPayment();
+      if (current && current.reference !== reference) return;
+    }
+    await AsyncStorage.removeItem(PENDING_PAYMENT_KEY);
+  } catch {}
+}
+
+// Invite expiry arrives on manager/invite DTOs as inviteExpiresAt; the
+// shared Organization type does not declare it yet, so read it defensively.
+export function inviteExpiresAtOf(org: Organization | null | undefined): string | null {
+  const value = (org as any)?.inviteExpiresAt;
+  return typeof value === 'string' && value ? value : null;
+}
+
+export function formatInviteExpiry(org: Organization | null | undefined): string | null {
+  const raw = inviteExpiresAtOf(org);
+  if (!raw) return null;
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return null;
+  const label = date.toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+  return date.getTime() <= Date.now()
+    ? `Invite expired on ${label} — ask the organization for a new invite code.`
+    : `Invite expires on ${label}.`;
+}
+
+// Cap for a base64 photo sent to the server (~300KB of image data).
+const MAX_PHOTO_BASE64_CHARS = 400_000;
+
+/**
+ * A photo picked on this device is a file:// (or content://) URI that means
+ * nothing to the server or the manager's device. Downscale it and send a
+ * size-capped base64 data URI instead. If conversion is unavailable or the
+ * result is still too large, send the original URI — present at least, so
+ * the member's own pass can still show their photo.
+ */
+export async function preparePhotoForServer(
+  photoUri?: string | null,
+): Promise<string | null> {
+  if (!photoUri) return null;
+  if (!/^(file:|content:|ph:|assets-library:)/.test(photoUri)) return photoUri;
+  try {
+    const { manipulateAsync, SaveFormat } = await import('expo-image-manipulator');
+    const result = await manipulateAsync(photoUri, [{ resize: { width: 512 } }], {
+      compress: 0.6,
+      format: SaveFormat.JPEG,
+      base64: true,
+    });
+    if (result.base64 && result.base64.length <= MAX_PHOTO_BASE64_CHARS) {
+      return `data:image/jpeg;base64,${result.base64}`;
+    }
+    console.warn('Member photo too large to send to server; sending local URI instead.');
+  } catch (err) {
+    console.warn('Could not convert member photo for server; sending local URI:', err);
+  }
+  return photoUri;
+}
+
 /**
  * Merge a server org DTO over the copy this device manages.
  * The server is the authority for tier/memberLimit (no local ratchet: a
@@ -77,13 +180,14 @@ export function mergeServerOrg(local: Organization | undefined, server: Organiza
     tier: server.tier ?? local.tier,
     memberLimit: server.memberLimit ?? local.memberLimit,
     inviteCode: server.inviteCode || local.inviteCode,
+    inviteExpiresAt: inviteExpiresAtOf(server) ?? inviteExpiresAtOf(local),
     managerPin: local.managerPin || server.managerPin,
     managerEmail: server.managerEmail || local.managerEmail,
     managerName: server.managerName || local.managerName,
     payoutBankDetails: server.payoutBankDetails || local.payoutBankDetails,
     payoutHistory: server.payoutHistory || local.payoutHistory,
     coAdmins: server.coAdmins || local.coAdmins,
-  };
+  } as Organization;
 }
 
 function notAvailable(feature: string): Error {
@@ -143,12 +247,28 @@ interface OrgContextValue {
     email: string,
     amount: number,
     memberName?: string,
-    options?: { inviteCode: string; customFieldsData?: Record<string, string> },
+    options?: {
+      inviteCode: string;
+      customFieldsData?: Record<string, string>;
+      photoUri?: string | null;
+    },
   ) => Promise<{ authorization_url: string; reference: string; access_code: string }>;
   verifyPaymentAndJoin: (
     orgId: string,
     reference: string,
     memberData: { memberName: string; memberEmail?: string; inviteCode?: string; customFieldsData: Record<string, string>; photoUri?: string | null },
+  ) => Promise<{ card: Card; member: OrgMember; organization: Organization }>;
+  /**
+   * Recover a pass for a member payment that was charged but never
+   * verified on this device (app killed, WebView died). Asks the server
+   * to re-check the reference and issue/return the pass. Throws with the
+   * server's reason when the payment cannot be confirmed — the member
+   * must not pay again without checking.
+   */
+  recoverPass: (
+    orgId: string,
+    reference: string,
+    email: string,
   ) => Promise<{ card: Card; member: OrgMember; organization: Organization }>;
   requestWithdrawal: (
     orgId: string,
@@ -225,24 +345,33 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
       }
       let localOrgs = Array.from(byId.values());
 
-      // Refresh ONLY orgs this device manages from the server. Never adopt
-      // every server org as "managed" (that handed every user every org).
-      if (localOrgs.length > 0) {
+      // Signed in: GET /organizations returns ONLY the orgs owned by the
+      // signed-in manager. Fetch them even when this device has no local
+      // orgs (manager on a new phone) and adopt them as managed — the
+      // server bound them to this account at creation. Local-only orgs
+      // (legacy PIN-managed, not owned by this account) are kept as-is;
+      // never adopt orgs the server did not return for this account.
+      if (accessToken) {
         try {
           const res = await fetchWithTimeout(`${API_BASE_URL}/organizations`, {
             headers: { ...authHeaders() },
           });
           if (res.ok) {
             const json = await readJsonSafe(res);
-            const serverOrgs: Organization[] = json?.organizations || [];
-            const serverById = new Map(serverOrgs.map((o) => [o.id, o]));
-            localOrgs = localOrgs.map((local) => {
-              const server = serverById.get(local.id);
-              if (!server) return local;
+            const serverOrgs: Organization[] = Array.isArray(json?.organizations)
+              ? json.organizations
+              : [];
+            const localById = new Map(localOrgs.map((o) => [o.id, o]));
+            const merged = serverOrgs.map((server) =>
               // Server tier wins outright (no ratchet); manager-only
-              // fields the DTO omits are preserved from the local copy.
-              return mergeServerOrg(local, server);
-            });
+              // fields the DTO omits (local PIN) are preserved.
+              mergeServerOrg(localById.get(server.id), server),
+            );
+            const serverIds = new Set(serverOrgs.map((o) => o.id));
+            localOrgs = [
+              ...merged,
+              ...localOrgs.filter((local) => !serverIds.has(local.id)),
+            ];
           }
         } catch (err) {
           console.warn('Could not refresh managed orgs from server, using local cache:', err);
@@ -257,7 +386,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsLoading(false);
     }
-  }, [authHeaders]);
+  }, [authHeaders, accessToken]);
 
   useEffect(() => {
     loadLocalManagedOrgs();
@@ -473,6 +602,9 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
           ...memberData,
           memberEmail: memberData.memberEmail.trim().toLowerCase(),
           inviteCode: memberData.inviteCode.trim(),
+          // Local file:// URIs are meaningless server-side; send a
+          // size-capped data URI when conversion succeeds.
+          photoUri: await preparePhotoForServer(memberData.photoUri),
         }),
       });
       const json = await readJsonSafe(res);
@@ -626,7 +758,11 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     email: string,
     amount: number,
     memberName?: string,
-    options?: { inviteCode: string; customFieldsData?: Record<string, string> },
+    options?: {
+      inviteCode: string;
+      customFieldsData?: Record<string, string>;
+      photoUri?: string | null;
+    },
   ) => {
     // Member payment initialize requires the invite code and a valid
     // member email, same as join.
@@ -649,6 +785,11 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         memberName: memberName || memberEmail,
         inviteCode: options.inviteCode.trim(),
         customFieldsData: options.customFieldsData || {},
+        // The paid-join photo bug: the photo must reach the server at
+        // initialize time, because verify/recovery may happen on a
+        // later launch when the local file is gone. Convert local
+        // file:// URIs to a size-capped data URI where possible.
+        photoUri: await preparePhotoForServer(options.photoUri),
         callbackUrl: 'nascard://payment/success',
       }),
     });
@@ -660,12 +801,65 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
           'Payment could not be started, so no charge was made and no pass was issued. Please try again.',
       );
     }
+    // Persist the reference BEFORE the Paystack checkout opens, so a
+    // killed app / dead WebView can still recover the paid pass.
+    await savePendingPayment({
+      reference: data.reference,
+      orgId,
+      email: memberEmail,
+      kind: 'member',
+      memberName: memberName || memberEmail,
+      inviteCode: options.inviteCode.trim(),
+      amount,
+      createdAt: new Date().toISOString(),
+    });
     return {
       authorization_url: authorizationUrl,
       reference: data.reference,
       access_code: data.access_code || '',
     };
   }, []);
+
+  // Shared by verify + recovery: turn a server-issued pass payload into a
+  // wallet card. The server is the only issuer; nothing is minted locally.
+  const adoptIssuedPass = useCallback(
+    async (
+      data: any,
+      fallbackPhotoUri?: string | null,
+    ): Promise<{ card: Card; member: OrgMember; organization: Organization }> => {
+      const cardPayload = data.issuedCard;
+      const card: Card = {
+        id: cardPayload.id,
+        profileId: cardPayload.profileId || 'personal',
+        cardType: cardPayload.cardType || 'membership',
+        title: cardPayload.title,
+        nameOnCard: cardPayload.nameOnCard,
+        idNumber: cardPayload.idNumber,
+        expiryDate: cardPayload.expiryDate,
+        frontImageUri: cardPayload.frontImageUri || fallbackPhotoUri || null,
+        backImageUri: null,
+        barcodeFormat: 'qr',
+        barcodeValue: cardPayload.barcodeValue,
+        notes: cardPayload.notes,
+        isPartnerIssued: true,
+        orgId: cardPayload.orgId,
+        orgName: cardPayload.orgName,
+        primaryColor: cardPayload.primaryColor,
+        secondaryColor: cardPayload.secondaryColor,
+        accentColor: cardPayload.accentColor,
+        logoUri: cardPayload.logoUri,
+        customFields: cardPayload.customFields || {},
+        verificationToken: cardPayload.verificationToken,
+        memberId: cardPayload.memberId || data.member?.id,
+        createdAt: cardPayload.createdAt,
+        updatedAt: cardPayload.updatedAt,
+      } as Card;
+
+      await addCard(card);
+      return { card, member: data.member, organization: data.organization };
+    },
+    [addCard],
+  );
 
   // ── Payment: Verify and issue card ────────────────────────────────────────
   const verifyPaymentAndJoin = useCallback(async (
@@ -682,7 +876,11 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
     const res = await fetchWithTimeout(`${API_BASE_URL}/organizations/${orgId}/payment/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reference, ...memberData }),
+      body: JSON.stringify({
+        reference,
+        ...memberData,
+        photoUri: await preparePhotoForServer(memberData.photoUri),
+      }),
     });
 
     if (!res.ok) {
@@ -691,46 +889,55 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         const errData = await res.json();
         if (errData?.error) errMsg = errData.error;
       } catch {}
-      throw new Error(errMsg);
+      throw new Error(`${errMsg} (Payment reference: ${reference} — keep it, do not pay again.)`);
     }
 
     const data = await readJsonSafe(res);
     if (!data?.issuedCard || !data?.member || !data?.organization) {
       throw new Error(
-        'Payment verification did not return a pass. If you were charged, contact support with your payment reference — do not pay again.',
+        `Payment verification did not return a pass. If you were charged, use Recover My Pass or contact support with your payment reference ${reference} — do not pay again.`,
       );
     }
-    const cardPayload = data.issuedCard;
-    const card: Card = {
-      id: cardPayload.id,
-      profileId: cardPayload.profileId || 'personal',
-      cardType: cardPayload.cardType || 'membership',
-      title: cardPayload.title,
-      nameOnCard: cardPayload.nameOnCard,
-      idNumber: cardPayload.idNumber,
-      expiryDate: cardPayload.expiryDate,
-      frontImageUri: cardPayload.frontImageUri || memberData.photoUri || null,
-      backImageUri: null,
-      barcodeFormat: 'qr',
-      barcodeValue: cardPayload.barcodeValue,
-      notes: cardPayload.notes,
-      isPartnerIssued: true,
-      orgId: cardPayload.orgId,
-      orgName: cardPayload.orgName,
-      primaryColor: cardPayload.primaryColor,
-      secondaryColor: cardPayload.secondaryColor,
-      accentColor: cardPayload.accentColor,
-      logoUri: cardPayload.logoUri,
-      customFields: cardPayload.customFields || {},
-      verificationToken: cardPayload.verificationToken,
-      memberId: cardPayload.memberId || data.member?.id,
-      createdAt: cardPayload.createdAt,
-      updatedAt: cardPayload.updatedAt,
-    } as Card;
+    const result = await adoptIssuedPass(data, memberData.photoUri);
+    await clearPendingPayment(reference);
+    return result;
+  }, [adoptIssuedPass]);
 
-    await addCard(card);
-    return { card, member: data.member, organization: data.organization };
-  }, [addCard]);
+  // ── Payment: Recover a paid pass ──────────────────────────────────────────
+  const recoverPass = useCallback(
+    async (
+      orgId: string,
+      reference: string,
+      email: string,
+    ): Promise<{ card: Card; member: OrgMember; organization: Organization }> => {
+      const cleanEmail = (email || '').trim().toLowerCase();
+      if (!reference?.trim()) {
+        throw new Error('Enter your payment reference to recover your pass.');
+      }
+      if (!EMAIL_RE.test(cleanEmail)) {
+        throw new Error('Enter the email address you paid with to recover your pass.');
+      }
+      const res = await fetchWithTimeout(
+        `${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/recover-pass`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reference: reference.trim(), email: cleanEmail }),
+        },
+      );
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data?.issuedCard || !data?.member || !data?.organization) {
+        throw new Error(
+          data?.error ||
+            `Your pass could not be recovered yet. If you completed payment, wait a minute and try again, or contact support with reference ${reference.trim()} — do not pay again.`,
+        );
+      }
+      const result = await adoptIssuedPass(data, data.member?.photoUri || null);
+      await clearPendingPayment(reference.trim());
+      return result;
+    },
+    [adoptIssuedPass],
+  );
 
   // ── Withdrawal Request ──────────────────────────────────────────────────
   const requestWithdrawal = useCallback(async (
@@ -776,6 +983,7 @@ export function OrgProvider({ children }: { children: React.ReactNode }) {
         refreshManagedOrgs,
         initializePayment,
         verifyPaymentAndJoin,
+        recoverPass,
         requestWithdrawal,
         loadLocalManagedOrgs,
       }}

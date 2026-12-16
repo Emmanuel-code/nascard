@@ -2,7 +2,7 @@ import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -37,6 +37,65 @@ import {
   type WithdrawalProvider,
 } from '@/lib/currency';
 
+// Manager-authenticated dashboard figures. These come ONLY from a
+// manager-authorized response (GET /organizations/:id/members returns
+// the manager DTO + roster stats; a dashboard object with the same
+// fields is also accepted). The public org DTO omits balances, so when
+// manager data has not loaded the UI shows '—', never a stale GH₵0.
+type ManagerDashboard = {
+  netBalance: number | null;
+  gross: number | null;
+  platformFee: number | null;
+  totalWithdrawn: number | null;
+  activeMemberCount: number | null;
+  totalMemberCount: number | null;
+  // undefined = server did not say; null = legacy invite, no expiry set
+  inviteExpiresAt: string | null | undefined;
+  withdrawalsEnabled: boolean | null;
+};
+
+function numOrNull(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function parseManagerDashboard(data: any): ManagerDashboard | null {
+  if (!data || typeof data !== 'object') return null;
+  const org = data.organization && typeof data.organization === 'object' ? data.organization : {};
+  const dash = data.dashboard && typeof data.dashboard === 'object' ? data.dashboard : {};
+  const stats = data.stats && typeof data.stats === 'object' ? data.stats : {};
+  const pick = (...keys: string[]) => {
+    for (const src of [dash, org, stats, data]) {
+      for (const k of keys) if (src[k] !== undefined) return src[k];
+    }
+    return undefined;
+  };
+  const inviteRaw = pick('inviteExpiresAt', 'inviteCodeExpiresAt', 'inviteExpiry');
+  const withdrawalsRaw = pick('withdrawalsEnabled', 'withdrawEnabled', 'payoutsEnabled', 'withdrawals_disabled');
+  const parsed: ManagerDashboard = {
+    netBalance: numOrNull(pick('netBalance', 'availableBalance', 'balance', 'net')),
+    gross: numOrNull(pick('totalGrossRevenue', 'grossRevenue', 'grossCollected', 'gross')),
+    platformFee: numOrNull(pick('platformFeeCollected', 'platformFees', 'platformFee')),
+    totalWithdrawn: numOrNull(pick('totalWithdrawn', 'withdrawn')),
+    activeMemberCount: numOrNull(pick('activeMemberCount', 'activeMembers', 'memberCount', 'active')),
+    totalMemberCount: numOrNull(pick('totalMemberCount', 'totalMembers', 'total')),
+    inviteExpiresAt:
+      inviteRaw === undefined ? undefined : inviteRaw ? String(inviteRaw) : null,
+    withdrawalsEnabled:
+      typeof withdrawalsRaw === 'boolean'
+        ? withdrawalsRaw
+        : withdrawalsRaw === undefined
+          ? null
+          : !withdrawalsRaw,
+  };
+  const hasAny =
+    parsed.netBalance !== null ||
+    parsed.gross !== null ||
+    parsed.activeMemberCount !== null ||
+    parsed.inviteExpiresAt !== undefined ||
+    parsed.withdrawalsEnabled !== null;
+  return hasAny ? parsed : null;
+}
+
 export default function OrgManagerDashboardScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const colors = useColors();
@@ -44,14 +103,9 @@ export default function OrgManagerDashboardScreen() {
   const router = useRouter();
   const { session, user } = useAuth();
   const {
+    managedOrgs,
     getOrgDetails,
-    getOrgMembers,
     bulkAddOrgMembers,
-    revokeMember,
-    requestWithdrawal,
-    bulkExpireOrgMembers,
-    bulkRevokeOrgMembers,
-    deleteOrg,
     resetManagerPin,
     rotateInviteCode,
   } = useOrg();
@@ -105,6 +159,13 @@ export default function OrgManagerDashboardScreen() {
   // Claim ownership (signed-in manager links this org to their account;
   // JWT only — the server rejects legacy PIN claims and rotates the PIN)
   const [claimBusy, setClaimBusy] = useState(false);
+  // Manager-authenticated figures (null until a manager-authorized
+  // response loads — public DTO zeros are never shown as balances).
+  const [dashboard, setDashboard] = useState<ManagerDashboard | null>(null);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  // null = server has not said yet; false = withdrawals disabled.
+  const [withdrawalsEnabled, setWithdrawalsEnabled] = useState<boolean | null>(null);
+  const withdrawIdempotencyRef = useRef<{ key: string; fingerprint: string } | null>(null);
 
   // Danger Zone Org Deletion Modal
   const [showDeleteOrgModal, setShowDeleteOrgModal] = useState(false);
@@ -275,7 +336,7 @@ export default function OrgManagerDashboardScreen() {
         setMembers(mergedMembers);
         setMembersError(null);
         if (org) {
-          setOrg({ ...org, activeMemberCount: mergedMembers.length });
+          setOrg({ ...org, activeMemberCount: mergedMembers.filter((m) => m.status === 'active').length });
         }
         await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         const joinLink = org?.inviteCode
@@ -419,27 +480,89 @@ export default function OrgManagerDashboardScreen() {
     if (!id) return;
     if (showRefreshingSpinner) setIsRefreshing(true);
     try {
-      const [orgResult, memberResult] = await Promise.allSettled([
-        getOrgDetails(id),
-        getOrgMembers(id),
-      ]);
-      if (orgResult.status === 'fulfilled' && orgResult.value) {
-        setOrg(orgResult.value);
+      let baseOrg: Organization | null = null;
+      try {
+        baseOrg = await getOrgDetails(id);
+      } catch {
+        baseOrg = null;
+      }
+      if (baseOrg) {
+        setOrg((prev) =>
+          prev && prev.id === baseOrg!.id
+            ? { ...baseOrg!, managerPin: prev.managerPin || baseOrg!.managerPin, inviteCode: baseOrg!.inviteCode || prev.inviteCode }
+            : baseOrg,
+        );
         setLoadFailed(false);
       } else if (!showRefreshingSpinner) {
         setLoadFailed(true);
       }
-      if (memberResult.status === 'fulfilled') {
-        setMembers(memberResult.value);
-        setMembersError(null);
-      } else {
-        // Roster could not be refreshed: keep any list on screen but
-        // label it as possibly out of date — never present it as live.
+
+      // Manager-authenticated data: the members endpoint returns the
+      // manager DTO (balance/gross/net/inviteExpiresAt) plus roster
+      // stats when the manager PIN and/or signed-in manager JWT is
+      // presented. Balances are taken from THIS response only — the
+      // public DTO above omits them and must not render as GH₵0.
+      const pin =
+        (baseOrg as any)?.managerPin ||
+        managedOrgs.find((o) => o.id === id)?.managerPin;
+      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 60000);
+      try {
+        const resp = await fetch(
+          `${apiBase}/api/organizations/${encodeURIComponent(id)}/members`,
+          {
+            headers: {
+              ...(pin ? { 'x-manager-pin': pin } : {}),
+              ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+            },
+            signal: controller.signal,
+          },
+        );
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok) {
+          throw new Error(
+            data?.error ||
+              'Manager data could not be loaded. Sign in as the manager (or use a device with the manager PIN saved) and refresh.',
+          );
+        }
+        if (Array.isArray(data?.members)) {
+          setMembers(data.members);
+          setMembersError(null);
+        }
+        const parsed = parseManagerDashboard(data);
+        if (parsed) {
+          setDashboard(parsed);
+          setDashboardError(null);
+          if (parsed.withdrawalsEnabled !== null) {
+            setWithdrawalsEnabled(parsed.withdrawalsEnabled);
+          }
+          if (data?.organization) {
+            setOrg((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...data.organization,
+                    managerPin: prev.managerPin || pin,
+                    inviteCode: data.organization.inviteCode || prev.inviteCode,
+                  }
+                : data.organization,
+            );
+          }
+        } else {
+          setDashboardError('The server did not return manager figures for this organization.');
+        }
+      } catch (e: any) {
         const msg =
-          memberResult.reason?.message ||
-          'The member roster could not be loaded from the server.';
+          e?.name === 'AbortError'
+            ? 'The nascard server took too long to respond (it can take up to a minute to wake up).'
+            : e?.message || 'The member roster could not be loaded from the server.';
+        // Keep any list/figures on screen but label them possibly stale.
         setMembersError(msg);
-        if (showRefreshingSpinner) Alert.alert('Roster Not Refreshed', msg);
+        setDashboardError(msg);
+        if (showRefreshingSpinner) Alert.alert('Dashboard Not Refreshed', msg);
+      } finally {
+        clearTimeout(timer);
       }
     } catch (err) {
       console.warn('[Org Dashboard] Refresh error:', err);
@@ -448,7 +571,7 @@ export default function OrgManagerDashboardScreen() {
       setIsLoading(false);
       if (showRefreshingSpinner) setIsRefreshing(false);
     }
-  }, [id, getOrgDetails, getOrgMembers]);
+  }, [id, getOrgDetails, managedOrgs, session?.access_token]);
 
   // Initial load
   useEffect(() => {
@@ -475,7 +598,10 @@ export default function OrgManagerDashboardScreen() {
       return;
     }
     const inviteLink = `nascard://org/join/${encodeURIComponent(org.inviteCode)}`;
-    const msg = `Join ${org.name} on nascard to claim your digital pass! Invite Code: ${org.inviteCode}\nLink: ${inviteLink}`;
+    const expiryNote = dashboard?.inviteExpiresAt
+      ? `\nThis invite expires on ${new Date(dashboard.inviteExpiresAt).toLocaleDateString()}.`
+      : '';
+    const msg = `Join ${org.name} on nascard to claim your digital pass! Invite Code: ${org.inviteCode}\nLink: ${inviteLink}${expiryNote}`;
     try {
       await Share.share({ message: msg });
     } catch (e) {
@@ -483,48 +609,53 @@ export default function OrgManagerDashboardScreen() {
     }
   };
 
-  const handleRevoke = (member: OrgMember) => {
+  // Individual revoke is kill-switched on the server (dangerous-routes
+  // gate), so it is presented as not available yet — never fake success.
+  const handleRevoke = (_member: OrgMember) => {
     Alert.alert(
-      'Revoke Member',
-      `Are you sure you want to revoke ${member.memberName}'s access pass? They will no longer be able to scan or use this pass.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Revoke',
-          style: 'destructive',
-          onPress: async () => {
-            if (!org) return;
-            try {
-              await revokeMember(org.id, member.id);
-              setMembers((prev) =>
-                prev.map((m) => (m.id === member.id ? { ...m, status: 'revoked' as const } : m)),
-              );
-            } catch (e: any) {
-              Alert.alert('Revoke Failed', e?.message || 'This member was not revoked.');
-            }
-          },
-        },
-      ],
+      'Not Available Yet',
+      'Revoking a member pass is temporarily disabled on the server for security maintenance, so nothing was changed.',
     );
   };
 
   const handleProcessWithdrawal = async () => {
     if (!org) return;
-    const amt = Number(withdrawAmount);
-    const available = org.netBalance || 0;
     const currency = org.currency || getCurrencyCode(org.country);
     const region = org.withdrawalRegion || getWithdrawalRegion(org.country);
 
+    // Withdrawals-disabled is surfaced before any PIN entry/submit.
+    if (withdrawalsEnabled === false) {
+      Alert.alert(
+        'Withdrawals Disabled',
+        'Withdrawals are currently disabled on the server, so no payout request was submitted and no money was moved.',
+      );
+      return;
+    }
+    if (region === 'manual') {
+      Alert.alert(
+        'Payouts Not Available Yet',
+        'Withdrawals are not available for this region yet, so no payout request was submitted and no money was moved.',
+      );
+      return;
+    }
+    // Balance must come from manager-authenticated data, not public DTO.
+    const available = dashboard?.netBalance;
+    if (available === null || available === undefined) {
+      Alert.alert(
+        'Balance Unavailable',
+        'Your manager balance has not loaded yet, so no payout was submitted. Refresh the dashboard as the manager and try again.',
+      );
+      return;
+    }
+    const amt = Number(withdrawAmount);
     if (!amt || amt <= 0) {
       Alert.alert('Invalid Amount', 'Please enter a valid withdrawal amount.');
       return;
     }
-
     if (amt > available) {
       Alert.alert('Insufficient Balance', `You can only withdraw up to ${formatAmount(available, currency)}.`);
       return;
     }
-
     const rawNum = accountNumber.replace(/[\s\-\+]/g, '');
     if (rawNum.length < 9 || rawNum.length > 15) {
       Alert.alert(
@@ -535,18 +666,6 @@ export default function OrgManagerDashboardScreen() {
       );
       return;
     }
-
-    if (region === 'manual') {
-      Alert.alert(
-        'Payouts Not Available Yet',
-        'Withdrawals are not available for this region yet, so no payout request was submitted and no money was moved.',
-      );
-      return;
-    }
-
-    // Manager PIN: checked locally only when this device knows it; the
-    // server always receives it (x-manager-pin) and makes the final call.
-    // Never accept a shared default PIN.
     if (!managerPinInput.trim()) {
       Alert.alert('Security PIN Required', 'Enter your manager PIN to request a withdrawal.');
       return;
@@ -556,89 +675,102 @@ export default function OrgManagerDashboardScreen() {
       return;
     }
 
+    // Idempotency key: stable across retries of the same request
+    // (same amount/destination), regenerated when the request changes,
+    // so a retry after a network failure cannot double-pay.
+    const fingerprint = [amt, selectedProvider.code, accountNumber.trim()].join('|');
+    if (!withdrawIdempotencyRef.current || withdrawIdempotencyRef.current.fingerprint !== fingerprint) {
+      withdrawIdempotencyRef.current = {
+        key: `wd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`,
+        fingerprint,
+      };
+    }
+    const idempotencyKey = withdrawIdempotencyRef.current.key;
+
     setIsSubmittingPayout(true);
     try {
-      const updatedOrg = await requestWithdrawal(org.id, {
-        amount: amt,
-        bankCode: selectedProvider.code,
-        bankName: selectedProvider.name,
-        accountNumber: accountNumber.trim(),
-        accountName: accountName.trim() || org.managerName,
-        managerPin: managerPinInput.trim(),
-      });
-
-      setOrg(updatedOrg);
+      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 60000);
+      let resp: Response;
+      try {
+        resp = await fetch(`${apiBase}/api/organizations/${encodeURIComponent(org.id)}/withdraw`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-manager-pin': managerPinInput.trim(),
+            'Idempotency-Key': idempotencyKey,
+            ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            amount: amt,
+            bankCode: selectedProvider.code,
+            bankName: selectedProvider.name,
+            accountNumber: accountNumber.trim(),
+            accountName: accountName.trim() || org.managerName,
+            managerPin: managerPinInput.trim(),
+            idempotencyKey,
+          }),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        const code = String(data?.code || '').toUpperCase();
+        const message = data?.error || 'Withdrawal request failed. No money was moved; please try again.';
+        if (code === 'WITHDRAWALS_DISABLED' || /withdrawals are disabled/i.test(message)) {
+          // Learn the disabled state so the UI shows it upfront from
+          // now on, and clear the PIN that was just entered.
+          setWithdrawalsEnabled(false);
+          setManagerPinInput('');
+          Alert.alert('Withdrawals Disabled', 'Withdrawals are currently disabled on the server. No money was moved.');
+          return;
+        }
+        throw new Error(message);
+      }
+      if (data?.organization) {
+        setOrg((prev) => (prev ? { ...prev, ...data.organization, managerPin: prev.managerPin } : data.organization));
+        const parsed = parseManagerDashboard(data);
+        if (parsed) setDashboard(parsed);
+      }
+      withdrawIdempotencyRef.current = null;
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setShowWithdrawModal(false);
       setWithdrawAmount('');
       setAccountNumber('');
       setAccountName('');
       setManagerPinInput('');
-
       Alert.alert(
         'Payout Requested! 💸',
         `${formatAmount(amt, currency)} withdrawal to ${selectedProvider.name} (${accountNumber.trim()}) has been submitted.`,
       );
     } catch (e: any) {
-      Alert.alert('Payout Failed', e?.message || 'Failed to process payout. Please try again.');
+      Alert.alert(
+        'Payout Failed',
+        e?.name === 'AbortError'
+          ? 'The server took too long to respond. The request may or may not have been received — retrying with the same details is safe (same idempotency key) and will not double-pay.'
+          : e?.message || 'Failed to process payout. Please try again.',
+      );
     } finally {
       setIsSubmittingPayout(false);
     }
   };
 
+  // Bulk expire/revoke have no server endpoint yet: honest
+  // 'not available yet', never a local-only fake success.
   const handleBulkExpire = () => {
-    if (!org || members.length === 0) {
-      Alert.alert('No Members', 'No members exist to expire.');
-      return;
-    }
     Alert.alert(
-      'Bulk Expire Passes ⚠️',
-      `This will mark ALL ${members.length} members as EXPIRED (e.g. End of Semester / Annual Renewal). Members will need to renew to regain entry. Are you sure?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Expire All Passes',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const count = await bulkExpireOrgMembers(org.id);
-              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-              setMembers((prev) => prev.map((m) => ({ ...m, status: 'expired' as const })));
-              Alert.alert('Bulk Expiration Complete', `Marked ${count} member passes as expired.`);
-            } catch (e: any) {
-              Alert.alert('Not Done', e?.message || 'No passes were expired.');
-            }
-          },
-        },
-      ],
+      'Not Available Yet',
+      'Expiring all passes at once needs a server update before it can be done safely, so no passes were expired.',
     );
   };
 
   const handleBulkRevoke = () => {
-    if (!org || members.length === 0) {
-      Alert.alert('No Members', 'No members exist to revoke.');
-      return;
-    }
     Alert.alert(
-      'Bulk Revoke All Passes 🛑',
-      `EMERGENCY: This will revoke gate access for ALL ${members.length} members once the server confirms it.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Revoke All Immediately',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const count = await bulkRevokeOrgMembers(org.id);
-              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-              setMembers((prev) => prev.map((m) => ({ ...m, status: 'revoked' as const })));
-              Alert.alert('Emergency Revocation Executed', `${count} member credentials have been revoked.`);
-            } catch (e: any) {
-              Alert.alert('Not Done', e?.message || 'No passes were revoked.');
-            }
-          },
-        },
-      ],
+      'Not Available Yet',
+      'Revoking all passes at once needs a server update before it can be done safely, so no passes were revoked.',
     );
   };
 
@@ -760,7 +892,14 @@ export default function OrgManagerDashboardScreen() {
   const handleClaimOwnership = async () => {
     if (!org || claimBusy) return;
     if (!session?.access_token) {
-      Alert.alert('Sign In Required', 'Sign in first, then claim ownership of this organization.');
+      Alert.alert(
+        'Sign In Required',
+        'Sign in with the manager email first, then come back here to claim ownership of this organization.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Sign In', onPress: () => router.push('/auth' as any) },
+        ],
+      );
       return;
     }
     // Claim requires the signed-in email to be the manager email. Legacy
@@ -770,6 +909,10 @@ export default function OrgManagerDashboardScreen() {
       Alert.alert(
         'Wrong Account',
         `You are signed in as ${user?.email}, but this organization's manager email is ${org.managerEmail}. Sign in with the manager account to claim ownership. Nothing was changed.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Sign In', onPress: () => router.push('/auth' as any) },
+        ],
       );
       return;
     }
@@ -830,10 +973,16 @@ export default function OrgManagerDashboardScreen() {
                   ? { ...prev, ...updated, managerPin: prev.managerPin || updated.managerPin }
                   : updated,
               );
+              const rotatedExpiry = (updated as any)?.inviteExpiresAt;
+              if (rotatedExpiry !== undefined) {
+                setDashboard((prev) =>
+                  prev ? { ...prev, inviteExpiresAt: rotatedExpiry ? String(rotatedExpiry) : null } : prev,
+                );
+              }
               await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
               Alert.alert(
                 'Invite Code Rotated',
-                `New invite code: ${updated.inviteCode}\nShare the new join link/QR poster — the old one no longer works.`,
+                `New invite code: ${updated.inviteCode}${rotatedExpiry ? `\nExpires: ${new Date(rotatedExpiry).toLocaleDateString()}` : ''}\nShare the new join link/QR poster — the old one no longer works.`,
               );
             } catch (e: any) {
               Alert.alert('Rotate Failed', e?.message || 'The invite code was not rotated.');
@@ -846,32 +995,13 @@ export default function OrgManagerDashboardScreen() {
     );
   };
 
+  // Deleting an organization has no server endpoint yet.
   const handleDeleteOrg = async () => {
-    if (!org) return;
-    if (deleteConfirmationText.trim().toLowerCase() !== org.name.trim().toLowerCase()) {
-      Alert.alert('Confirmation Mismatch', `Please type "${org.name}" exactly to confirm.`);
-      return;
-    }
-    if (!deletePinInput.trim() || (org.managerPin && deletePinInput.trim() !== org.managerPin)) {
-      Alert.alert('Invalid PIN', 'Enter your manager PIN to continue.');
-      return;
-    }
-
-    setIsDeletingOrg(true);
-    try {
-      await deleteOrg(org.id);
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setShowDeleteOrgModal(false);
-      Alert.alert(
-        'Organization Deleted',
-        `"${org.name}" has been permanently closed. All member passes have been invalidated.`,
-        [{ text: 'OK', onPress: () => router.replace('/org') }],
-      );
-    } catch (e: any) {
-      Alert.alert('Error', e?.message || 'Failed to delete organization.');
-    } finally {
-      setIsDeletingOrg(false);
-    }
+    setShowDeleteOrgModal(false);
+    Alert.alert(
+      'Not Available Yet',
+      'Deleting an organization needs a server update before it can be done safely, so nothing was deleted.',
+    );
   };
 
   const handleUpgrade = async (targetTier: 'pro' | 'enterprise') => {
@@ -999,11 +1129,19 @@ export default function OrgManagerDashboardScreen() {
   }
 
   const primaryColor = org.primaryColor || colors.primary;
-  const gross = org.totalGrossRevenue || 0;
-  const platformCut = org.platformFeeCollected || 0;
-  const netBalance = org.netBalance || 0;
-  const totalWithdrawn = org.totalWithdrawn || 0;
+  // Financial figures come from manager-authenticated dashboard data
+  // only. Null = not loaded / not authorized -> shown as '—'.
+  const gross = dashboard?.gross ?? null;
+  const platformCut = dashboard?.platformFee ?? null;
+  const netBalance = dashboard?.netBalance ?? null;
+  const totalWithdrawn = dashboard?.totalWithdrawn ?? null;
+  const activeMemberCount =
+    dashboard?.activeMemberCount ?? members.filter((m) => m.status === 'active').length;
+  const inviteExpiresAt = dashboard?.inviteExpiresAt;
+  const inviteExpiryDate = inviteExpiresAt ? new Date(inviteExpiresAt) : null;
+  const inviteExpired = Boolean(inviteExpiryDate && inviteExpiryDate.getTime() < Date.now());
   const orgCurrency = org.currency || getCurrencyCode(org.country);
+  const money = (v: number | null) => (v === null ? '—' : formatAmount(v, orgCurrency));
   const orgRegion = org.withdrawalRegion || getWithdrawalRegion(org.country);
   const hasMomoOption = orgRegion === 'gh';
   const currentProviders = getProvidersForRegion(orgRegion, payoutMethod);
@@ -1081,6 +1219,17 @@ export default function OrgManagerDashboardScreen() {
               <Text style={styles.bannerActionText}>{rotateBusy ? 'Rotating…' : 'Rotate Invite Code'}</Text>
             </TouchableOpacity>
           </View>
+
+          {/* Invite expiry (manager data) */}
+          <Text style={{ color: 'rgba(255,255,255,0.9)', fontSize: 12, fontFamily: 'Inter_500Medium', lineHeight: 17 }}>
+            {inviteExpiryDate
+              ? inviteExpired
+                ? `⚠️ This invite expired on ${inviteExpiryDate.toLocaleDateString()} — rotate the invite code to issue a new one. Old links/QR posters no longer work.`
+                : `Invite expires on ${inviteExpiryDate.toLocaleDateString()}. Rotate the code any time to invalidate old links/QR posters immediately.`
+              : dashboard && inviteExpiresAt === null
+                ? '⚠️ Legacy invite with no expiry date — rotate the invite code to set an expiry and invalidate old links/QR posters.'
+                : 'Invite expiry will show here once manager data loads. Rotate the code any time to invalidate old links/QR posters.'}
+          </Text>
         </View>
 
         {/* ── Organization Quota & Upgrade Card ── */}
@@ -1098,7 +1247,8 @@ export default function OrgManagerDashboardScreen() {
                   </View>
                 </View>
                 <Text style={[styles.tierQuotaSub, { color: colors.mutedForeground, marginTop: 2 }]}>
-                  {members.length} of {org.memberLimit || 25} active member slots used
+                  {activeMemberCount} active members of {org.memberLimit || 25} slots
+                  {members.length !== activeMemberCount ? ` · ${members.length} total on roster` : ''}
                 </Text>
               </View>
               {(org.tier || 'starter') === 'enterprise' ? (
@@ -1124,8 +1274,8 @@ export default function OrgManagerDashboardScreen() {
                 style={[
                   styles.progressBarFill,
                   {
-                    backgroundColor: (members.length / (org.memberLimit || 25)) >= 0.8 ? '#EF4444' : colors.primary,
-                    width: `${Math.min(100, Math.round((members.length / (org.memberLimit || 25)) * 100))}%`,
+                    backgroundColor: (activeMemberCount / (org.memberLimit || 25)) >= 0.8 ? '#EF4444' : colors.primary,
+                    width: `${Math.min(100, Math.round((activeMemberCount / (org.memberLimit || 25)) * 100))}%`,
                   },
                 ]}
               />
@@ -1149,41 +1299,97 @@ export default function OrgManagerDashboardScreen() {
               <View style={{ flex: 1 }}>
                 <Text style={[styles.balanceSubLabel, { color: colors.mutedForeground }]}>Available Net Balance</Text>
                 <Text style={[styles.balanceBigText, { color: colors.primary }]}>
-                  {formatAmount(netBalance, orgCurrency)}
+                  {money(netBalance)}
                 </Text>
+                {netBalance === null ? (
+                  <Text style={{ color: colors.mutedForeground, fontSize: 11, fontFamily: 'Inter_400Regular', marginTop: 2 }}>
+                    Manager balance not loaded yet — refresh as the signed-in manager.
+                  </Text>
+                ) : null}
               </View>
               <TouchableOpacity
-                style={[styles.withdrawActionBtn, { backgroundColor: colors.primary }]}
+                style={[
+                  styles.withdrawActionBtn,
+                  {
+                    backgroundColor: colors.primary,
+                    opacity:
+                      withdrawalsEnabled === false || netBalance === null || netBalance <= 0 ? 0.55 : 1,
+                  },
+                ]}
                 onPress={() => setShowWithdrawModal(true)}
-                disabled={netBalance <= 0}
+                disabled={withdrawalsEnabled === false || netBalance === null || netBalance <= 0}
+                accessibilityLabel={
+                  withdrawalsEnabled === false
+                    ? 'Payouts disabled on the server'
+                    : netBalance === null
+                      ? 'Payout unavailable until manager balance loads'
+                      : 'Request payout'
+                }
+                accessibilityRole="button"
+                accessibilityState={{
+                  disabled: withdrawalsEnabled === false || netBalance === null || netBalance <= 0,
+                }}
               >
                 <Ionicons name="cash-outline" size={16} color={colors.primaryForeground} />
                 <Text style={[styles.withdrawActionText, { color: colors.primaryForeground }]}>
-                  {netBalance > 0 ? `Payout (${getRegionLabel(orgRegion)})` : 'No Funds'}
+                  {withdrawalsEnabled === false
+                    ? 'Payouts Disabled'
+                    : netBalance === null
+                      ? 'Balance Unavailable'
+                      : netBalance > 0
+                        ? `Payout (${getRegionLabel(orgRegion)})`
+                        : 'No Funds'}
                 </Text>
               </TouchableOpacity>
             </View>
+
+            {withdrawalsEnabled === false ? (
+              <View style={{ backgroundColor: '#F59E0B18', borderColor: '#F59E0B40', borderWidth: 1, borderRadius: 12, padding: 12 }}>
+                <Text style={{ color: '#F59E0B', fontSize: 13, fontFamily: 'Inter_700Bold' }}>
+                  Withdrawals are currently disabled on the server.
+                </Text>
+                <Text style={{ color: colors.mutedForeground, fontSize: 12, fontFamily: 'Inter_400Regular', marginTop: 2, lineHeight: 17 }}>
+                  Your balance above is real and stays in the organization account, but no
+                  payout can be submitted until withdrawals are enabled. No money has been moved.
+                </Text>
+              </View>
+            ) : dashboard && withdrawalsEnabled === null ? (
+              <Text style={{ color: colors.mutedForeground, fontSize: 12, fontFamily: 'Inter_400Regular', lineHeight: 17 }}>
+                Payout availability is confirmed by the server when you submit — if
+                withdrawals are disabled you will be told before any money moves, and
+                this screen will then show payouts as disabled.
+              </Text>
+            ) : dashboardError && !dashboard ? (
+              <View style={{ backgroundColor: '#EF444418', borderColor: '#EF444440', borderWidth: 1, borderRadius: 12, padding: 12 }}>
+                <Text style={{ color: '#EF4444', fontSize: 13, fontFamily: 'Inter_600SemiBold' }}>
+                  Manager figures could not be loaded, so balances are hidden rather than shown as GH₵0.
+                </Text>
+                <Text style={{ color: colors.mutedForeground, fontSize: 12, fontFamily: 'Inter_400Regular', marginTop: 2 }}>
+                  {dashboardError}
+                </Text>
+              </View>
+            ) : null}
 
             {/* 3 Grid Financial Breakdowns */}
             <View style={styles.ledgerGrid}>
               <View style={[styles.gridBox, { backgroundColor: colors.secondary }]}>
                 <Text style={[styles.gridLabel, { color: colors.mutedForeground }]}>Gross Collected</Text>
                 <Text style={[styles.gridVal, { color: colors.foreground }]}>
-                  {formatAmount(gross, orgCurrency)}
+                  {money(gross)}
                 </Text>
               </View>
 
               <View style={[styles.gridBox, { backgroundColor: colors.secondary }]}>
                 <Text style={[styles.gridLabel, { color: colors.mutedForeground }]}>3% Platform Fee</Text>
                 <Text style={[styles.gridVal, { color: '#F59E0B' }]}>
-                  {formatAmount(platformCut, orgCurrency)}
+                  {money(platformCut)}
                 </Text>
               </View>
 
               <View style={[styles.gridBox, { backgroundColor: colors.secondary }]}>
                 <Text style={[styles.gridLabel, { color: colors.mutedForeground }]}>Total Withdrawn</Text>
                 <Text style={[styles.gridVal, { color: colors.foreground }]}>
-                  {formatAmount(totalWithdrawn, orgCurrency)}
+                  {money(totalWithdrawn)}
                 </Text>
               </View>
             </View>
@@ -1233,6 +1439,15 @@ export default function OrgManagerDashboardScreen() {
                   )}
                 </View>
                 <Text style={[styles.qrCodeText, { color: colors.foreground }]}>Code: {org.inviteCode || '—'}</Text>
+                <Text style={{ color: inviteExpired ? '#EF4444' : colors.mutedForeground, fontSize: 12, fontFamily: 'Inter_500Medium', textAlign: 'center' }}>
+                  {inviteExpiryDate
+                    ? inviteExpired
+                      ? `Expired ${inviteExpiryDate.toLocaleDateString()} — rotate the invite code and reprint this poster.`
+                      : `Invite expires ${inviteExpiryDate.toLocaleDateString()} — reprint after rotating.`
+                    : dashboard && inviteExpiresAt === null
+                      ? 'Legacy invite with no expiry — rotate the invite code to set one.'
+                      : 'Invite expiry not loaded yet.'}
+                </Text>
               </View>
 
               <TouchableOpacity
@@ -1289,8 +1504,11 @@ export default function OrgManagerDashboardScreen() {
                       </Text>
                     </View>
                     <TouchableOpacity
-                      onPress={() => handleRemoveCoAdmin(admin.email)}
-                      style={{ padding: 6 }}
+                      disabled
+                      accessibilityLabel="Remove co-admin, not available yet"
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: true }}
+                      style={{ padding: 6, opacity: 0.4 }}
                     >
                       <Ionicons name="trash-outline" size={16} color="#FF6B6B" />
                     </TouchableOpacity>
@@ -1302,32 +1520,46 @@ export default function OrgManagerDashboardScreen() {
             {/* Action Buttons: Add Co-Admin & Handover Ownership */}
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
               <TouchableOpacity
-                style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: colors.primary }]}
-                onPress={() => setShowCoAdminModal(true)}
-                activeOpacity={0.85}
+                disabled
+                accessibilityLabel="Add co-admin, not available yet"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: true }}
+                style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: colors.primary, opacity: 0.5 }]}
               >
                 <Ionicons name="person-add-outline" size={15} color={colors.primaryForeground} />
                 <Text style={[styles.withdrawActionBtnText, { color: colors.primaryForeground }]}>Add Co-Admin</Text>
               </TouchableOpacity>
 
               <TouchableOpacity
-                style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border }]}
-                onPress={() => setShowHandoverModal(true)}
-                activeOpacity={0.85}
+                disabled
+                accessibilityLabel="Handover ownership, not available yet"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: true }}
+                style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: colors.card, borderWidth: 1, borderColor: colors.border, opacity: 0.5 }]}
               >
                 <Ionicons name="swap-horizontal-outline" size={15} color={colors.foreground} />
                 <Text style={[styles.withdrawActionBtnText, { color: colors.foreground }]}>Handover Pass</Text>
               </TouchableOpacity>
             </View>
+            <Text style={[styles.activeInfoSub, { color: colors.mutedForeground, fontSize: 12 }]}>
+              Co-admins and ownership handover are not available yet — they need a server
+              update before they can be done safely.
+            </Text>
           </View>
 
           {/* Member Roster Section */}
           <View style={styles.rosterHeader}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <Text style={[styles.sectionTitle, { color: colors.foreground }]}>Member Roster</Text>
-              <TouchableOpacity onPress={() => setShowCsvModal(true)} style={[styles.exportCsvBtn, { backgroundColor: colors.primary + '18' }]}>
-                <Ionicons name="cloud-upload-outline" size={14} color={colors.primary} />
-                <Text style={[styles.exportCsvText, { color: colors.primary }]}>Bulk CSV Import</Text>
+              <TouchableOpacity
+                disabled
+                accessibilityLabel="Bulk CSV import, not available yet"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: true }}
+                style={[styles.exportCsvBtn, { backgroundColor: colors.primary + '18', opacity: 0.5 }]}
+              >
+                <Ionicons name="cloud-upload-outline" size={14} color={colors.mutedForeground} />
+                <Text style={[styles.exportCsvText, { color: colors.mutedForeground }]}>Bulk CSV Import (not available yet)</Text>
               </TouchableOpacity>
               <TouchableOpacity onPress={() => setShowDbExportModal(true)} style={[styles.exportCsvBtn, { backgroundColor: colors.primary + '15' }]}>
                 <Ionicons name="server-outline" size={14} color={colors.primary} />
@@ -1335,21 +1567,26 @@ export default function OrgManagerDashboardScreen() {
               </TouchableOpacity>
               {members.length > 0 && (
                 <>
-                  <TouchableOpacity onPress={handleBulkExpire} accessibilityLabel="Bulk expire passes" accessibilityRole="button" style={[styles.exportCsvBtn, { backgroundColor: '#F59E0B20' }]}>
+                  <TouchableOpacity disabled accessibilityLabel="Bulk expire passes, not available yet" accessibilityRole="button" accessibilityState={{ disabled: true }} style={[styles.exportCsvBtn, { backgroundColor: '#F59E0B20', opacity: 0.5 }]}>
                     <Ionicons name="time-outline" size={14} color="#F59E0B" />
-                    <Text style={[styles.exportCsvText, { color: '#F59E0B' }]}>Expire All</Text>
+                    <Text style={[styles.exportCsvText, { color: '#F59E0B' }]}>Expire All (not available yet)</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={handleBulkRevoke} accessibilityLabel="Bulk revoke passes" accessibilityRole="button" style={[styles.exportCsvBtn, { backgroundColor: '#EF444420' }]}>
+                  <TouchableOpacity disabled accessibilityLabel="Bulk revoke passes, not available yet" accessibilityRole="button" accessibilityState={{ disabled: true }} style={[styles.exportCsvBtn, { backgroundColor: '#EF444420', opacity: 0.5 }]}>
                     <Ionicons name="ban-outline" size={14} color="#EF4444" />
-                    <Text style={[styles.exportCsvText, { color: '#EF4444' }]}>Revoke All</Text>
+                    <Text style={[styles.exportCsvText, { color: '#EF4444' }]}>Revoke All (not available yet)</Text>
                   </TouchableOpacity>
                 </>
               )}
             </View>
             <Text style={[styles.rosterCount, { color: colors.mutedForeground }]}>
-              {members.length} / {org.memberLimit}
+              {activeMemberCount} active · {members.length} total / {org.memberLimit}
             </Text>
           </View>
+
+          <Text style={{ color: colors.mutedForeground, fontSize: 12, fontFamily: 'Inter_400Regular', marginBottom: 10 }}>
+            CSV import, bulk expire/revoke and individual revoke are not available yet
+            (disabled on the server for security maintenance).
+          </Text>
 
           {membersError ? (
             <View style={{ backgroundColor: '#EF444418', borderColor: '#EF444440', borderWidth: 1, borderRadius: 12, padding: 12, marginBottom: 10 }}>
@@ -1433,7 +1670,13 @@ export default function OrgManagerDashboardScreen() {
                   </TouchableOpacity>
 
                   {member.status === 'active' && (
-                    <TouchableOpacity onPress={() => handleRevoke(member)} style={styles.revokeBtn}>
+                    <TouchableOpacity
+                      disabled
+                      accessibilityLabel={`Revoke ${member.memberName}, not available yet`}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: true }}
+                      style={[styles.revokeBtn, { opacity: 0.4 }]}
+                    >
                       <Ionicons name="ban-outline" size={18} color="#EF4444" />
                     </TouchableOpacity>
                   )}
@@ -1455,7 +1698,7 @@ export default function OrgManagerDashboardScreen() {
             </View>
 
             <Text style={[styles.activeInfoSub, { color: colors.mutedForeground }]}>
-              Deleting this organization permanently disables all member credentials, cancels digital passes, and purges database records. This cannot be undone.
+              Deleting an organization is not available yet — it needs a server update before it can be done safely. Nothing here deletes your organization or member passes.
             </Text>
 
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 6 }}>
@@ -1468,15 +1711,37 @@ export default function OrgManagerDashboardScreen() {
               </TouchableOpacity>
 
               <TouchableOpacity
-                style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: '#EF4444' }]}
-                onPress={() => setShowDeleteOrgModal(true)}
+                disabled
+                accessibilityLabel="Delete organization, not available yet"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: true }}
+                style={[styles.withdrawActionBtn, { flex: 1, backgroundColor: '#EF4444', opacity: 0.5 }]}
               >
                 <Ionicons name="trash-outline" size={15} color="#FFFFFF" />
-                <Text style={[styles.withdrawActionBtnText, { color: '#FFFFFF' }]}>Delete Organization</Text>
+                <Text style={[styles.withdrawActionBtnText, { color: '#FFFFFF' }]}>Delete Organization (not available yet)</Text>
               </TouchableOpacity>
             </View>
 
-            {session?.access_token ? (
+            {!session?.access_token ? (
+              <View style={{ gap: 8, marginTop: 6 }}>
+                <Text style={[styles.activeInfoSub, { color: colors.mutedForeground }]}>
+                  Claim ownership by signing in with the manager email ({org.managerEmail}).
+                  Claiming links this organization to your account and rotates the manager PIN;
+                  the new PIN is shown once.
+                </Text>
+                <TouchableOpacity
+                  style={[styles.withdrawActionBtn, { backgroundColor: colors.primary }]}
+                  onPress={() => router.push('/auth' as any)}
+                  accessibilityLabel="Sign in to claim ownership"
+                  accessibilityRole="button"
+                >
+                  <Ionicons name="log-in-outline" size={15} color={colors.primaryForeground} />
+                  <Text style={[styles.withdrawActionBtnText, { color: colors.primaryForeground }]}>
+                    Sign In to Claim Ownership
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : session?.access_token ? (
               <View style={{ gap: 8, marginTop: 6 }}>
                 <Text style={[styles.activeInfoSub, { color: colors.mutedForeground }]}>
                   Signed in — link this organization to your account so ownership does not depend
@@ -1512,6 +1777,25 @@ export default function OrgManagerDashboardScreen() {
               </TouchableOpacity>
             </View>
 
+            {withdrawalsEnabled === false ? (
+              <View style={[styles.availBox, { backgroundColor: '#F59E0B18', borderColor: '#F59E0B40', borderWidth: 1, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }]}>
+                <Text style={{ fontFamily: 'Inter_700Bold', color: '#F59E0B', fontSize: 13 }}>
+                  Withdrawals are currently disabled on the server.
+                </Text>
+                <Text style={{ fontFamily: 'Inter_400Regular', color: colors.mutedForeground, fontSize: 12, lineHeight: 18 }}>
+                  No payout can be submitted right now and no money will be moved. Your
+                  balance stays in the organization account until withdrawals are enabled.
+                </Text>
+              </View>
+            ) : withdrawalsEnabled === null ? (
+              <View style={[styles.availBox, { backgroundColor: colors.primary + '10', flexDirection: 'column', alignItems: 'flex-start', gap: 4 }]}>
+                <Text style={{ fontFamily: 'Inter_400Regular', color: colors.mutedForeground, fontSize: 12, lineHeight: 18 }}>
+                  Payout availability is confirmed by the server when you submit. If
+                  withdrawals are disabled, you will be told immediately and no money moves.
+                </Text>
+              </View>
+            ) : null}
+
             {/* Region badge */}
             <View style={[styles.availBox, { backgroundColor: colors.primary + '12', marginBottom: 4 }]}>
               <Ionicons name="globe-outline" size={14} color={colors.primary} />
@@ -1527,7 +1811,7 @@ export default function OrgManagerDashboardScreen() {
                   📞 Contact Nascard Office / Dev
                 </Text>
                 <Text style={{ fontFamily: 'Inter_400Regular', color: colors.mutedForeground, fontSize: 12, lineHeight: 18 }}>
-                  Automated payouts currently run via Paystack (Ghana & Nigeria). For payouts outside these countries, submit your request below or contact Nascard office support.
+                  Automated payouts currently run via Paystack (Ghana & Nigeria). Payouts for this region are not available yet, so no request can be submitted here.
                 </Text>
               </View>
             ) : null}
@@ -1559,7 +1843,7 @@ export default function OrgManagerDashboardScreen() {
             <View style={[styles.availBox, { backgroundColor: colors.primary + '10' }]}>
               <Text style={[styles.availLabel, { color: colors.mutedForeground }]}>Available Balance:</Text>
               <Text style={[styles.availVal, { color: colors.primary }]}>
-                {formatAmount(netBalance, orgCurrency)}
+                {money(netBalance)}
               </Text>
             </View>
 
@@ -1568,7 +1852,8 @@ export default function OrgManagerDashboardScreen() {
               <Text style={[styles.inputLabel, { color: colors.foreground }]}>Amount to Withdraw ({orgCurrency})</Text>
               <TextInput
                 style={[styles.input, { backgroundColor: colors.background, color: colors.foreground, borderColor: colors.border }]}
-                placeholder={`Max ${formatAmount(netBalance, orgCurrency)}`}
+                placeholder={netBalance === null ? 'Balance unavailable' : `Max ${formatAmount(netBalance, orgCurrency)}`}
+                editable={withdrawalsEnabled !== false && orgRegion !== 'manual'}
                 placeholderTextColor={colors.mutedForeground}
                 value={withdrawAmount}
                 onChangeText={setWithdrawAmount}
@@ -1650,25 +1935,52 @@ export default function OrgManagerDashboardScreen() {
               </View>
               <TextInput
                 style={[styles.input, { backgroundColor: colors.background, color: colors.foreground, borderColor: colors.border }]}
-                placeholder="Enter manager PIN"
+                placeholder="Enter 6-digit manager PIN"
                 placeholderTextColor={colors.mutedForeground}
                 value={managerPinInput}
-                onChangeText={setManagerPinInput}
+                onChangeText={(v) => setManagerPinInput(v.replace(/[^0-9]/g, '').slice(0, 6))}
                 keyboardType="numeric"
-                maxLength={4}
+                maxLength={6}
                 secureTextEntry
+                editable={withdrawalsEnabled !== false && orgRegion !== 'manual'}
+                accessibilityLabel="Manager security PIN"
               />
             </View>
 
             {/* Submit */}
             <TouchableOpacity
-              style={[styles.modalSubmitBtn, { backgroundColor: colors.primary }]}
+              style={[
+                styles.modalSubmitBtn,
+                {
+                  backgroundColor: colors.primary,
+                  opacity:
+                    isSubmittingPayout || withdrawalsEnabled === false || orgRegion === 'manual' || netBalance === null
+                      ? 0.55
+                      : 1,
+                },
+              ]}
               onPress={handleProcessWithdrawal}
-              disabled={isSubmittingPayout}
+              disabled={isSubmittingPayout || withdrawalsEnabled === false || orgRegion === 'manual' || netBalance === null}
+              accessibilityLabel={
+                withdrawalsEnabled === false
+                  ? 'Withdrawals disabled on the server'
+                  : 'Confirm payout request'
+              }
+              accessibilityRole="button"
+              accessibilityState={{
+                disabled:
+                  isSubmittingPayout || withdrawalsEnabled === false || orgRegion === 'manual' || netBalance === null,
+              }}
             >
               <Ionicons name="send" size={18} color={colors.primaryForeground} />
               <Text style={[styles.modalSubmitText, { color: colors.primaryForeground }]}>
-                {isSubmittingPayout ? 'Processing Payout...' : 'Confirm Payout Request'}
+                {withdrawalsEnabled === false
+                  ? 'Withdrawals Disabled'
+                  : orgRegion === 'manual'
+                    ? 'Payouts Not Available Yet'
+                    : isSubmittingPayout
+                      ? 'Processing Payout...'
+                      : 'Confirm Payout Request'}
               </Text>
             </TouchableOpacity>
           </View>
@@ -1688,7 +2000,7 @@ export default function OrgManagerDashboardScreen() {
               </View>
 
               <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
-                Current Plan: <Text style={{ fontFamily: 'Inter_700Bold', color: colors.foreground }}>{(org.tier || 'starter').toUpperCase()}</Text> ({members.length} / {org.memberLimit || 25} Members). Upgrade your plan to increase active member capacity.
+                Current Plan: <Text style={{ fontFamily: 'Inter_700Bold', color: colors.foreground }}>{(org.tier || 'starter').toUpperCase()}</Text> ({activeMemberCount} active / {org.memberLimit || 25} slots). Upgrade your plan to increase active member capacity.
               </Text>
 
               {/* Billing Cycle Selector */}
@@ -1833,12 +2145,17 @@ export default function OrgManagerDashboardScreen() {
                 />
               </View>
 
+              <Text style={[styles.withdrawModalSub, { color: colors.mutedForeground }]}>
+                Adding a co-admin is not available yet — it needs a server update.
+              </Text>
               <TouchableOpacity
-                style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 14 }]}
-                onPress={handleAddCoAdmin}
-                activeOpacity={0.85}
+                disabled
+                accessibilityLabel="Confirm add admin, not available yet"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: true }}
+                style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 14, opacity: 0.5 }]}
               >
-                <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>Confirm Add Admin</Text>
+                <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>Not Available Yet</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1889,14 +2206,19 @@ export default function OrgManagerDashboardScreen() {
                 ]}
               />
 
+              <Text style={[styles.withdrawModalSub, { color: colors.mutedForeground }]}>
+                Bulk CSV import is temporarily disabled on the server for security
+                maintenance, so no passes can be imported right now.
+              </Text>
               <TouchableOpacity
-                style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 14 }]}
-                onPress={handleBulkCsvImport}
-                disabled={isImportingCsv}
-                activeOpacity={0.85}
+                disabled
+                accessibilityLabel="Import and issue passes, not available yet"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: true }}
+                style={[styles.submitWithdrawBtn, { backgroundColor: colors.primary, marginTop: 14, opacity: 0.5 }]}
               >
                 <Text style={[styles.submitWithdrawBtnText, { color: colors.primaryForeground }]}>
-                  {isImportingCsv ? 'Processing Import...' : 'Import & Issue Passes'}
+                  Not Available Yet
                 </Text>
               </TouchableOpacity>
             </View>
@@ -1953,12 +2275,17 @@ export default function OrgManagerDashboardScreen() {
                 ) : null}
               </View>
 
+              <Text style={[styles.withdrawModalSub, { color: colors.mutedForeground }]}>
+                Ownership handover is not available yet — it needs a server update.
+              </Text>
               <TouchableOpacity
-                style={[styles.submitWithdrawBtn, { backgroundColor: '#FF6B6B', marginTop: 14 }]}
-                onPress={handleHandoverOwnership}
-                activeOpacity={0.85}
+                disabled
+                accessibilityLabel="Confirm transfer ownership, not available yet"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: true }}
+                style={[styles.submitWithdrawBtn, { backgroundColor: '#FF6B6B', marginTop: 14, opacity: 0.5 }]}
               >
-                <Text style={[styles.submitWithdrawBtnText, { color: '#FFFFFF' }]}>Confirm Transfer Ownership</Text>
+                <Text style={[styles.submitWithdrawBtnText, { color: '#FFFFFF' }]}>Not Available Yet</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -2311,7 +2638,7 @@ export default function OrgManagerDashboardScreen() {
                   placeholder="Manager Security PIN"
                   placeholderTextColor={colors.mutedForeground}
                   keyboardType="number-pad"
-                  maxLength={4}
+                  maxLength={6}
                   secureTextEntry
                   style={[styles.withdrawInput, { color: colors.foreground, backgroundColor: colors.background, borderColor: colors.border }]}
                 />
@@ -2327,16 +2654,15 @@ export default function OrgManagerDashboardScreen() {
                       marginTop: 6,
                     },
                   ]}
-                  onPress={handleDeleteOrg}
-                  disabled={
-                    deleteConfirmationText.trim().toLowerCase() !== org.name.trim().toLowerCase() ||
-                    isDeletingOrg
-                  }
+                  disabled
+                  accessibilityLabel="Permanently delete organization, not available yet"
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: true }}
                   activeOpacity={0.85}
                 >
                   <Ionicons name="trash" size={18} color="#FFFFFF" />
                   <Text style={[styles.submitWithdrawBtnText, { color: '#FFFFFF' }]}>
-                    {isDeletingOrg ? 'Deleting Organization...' : 'Permanently Delete Organization'}
+                    {'Delete Organization — Not Available Yet'}
                   </Text>
                 </TouchableOpacity>
               </View>

@@ -15,7 +15,12 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useCards } from '@/contexts/CardContext';
-import { useOrg } from '@/contexts/OrgContext';
+import {
+  formatInviteExpiry,
+  getPendingPayment,
+  useOrg,
+  type PendingPayment,
+} from '@/contexts/OrgContext';
 import { useColors } from '@/hooks/useColors';
 import type { Organization } from '@/types/card';
 
@@ -29,7 +34,7 @@ export default function MemberJoinScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { cards } = useCards();
-  const { getOrgDetails, joinOrg, initializePayment } = useOrg();
+  const { getOrgDetails, joinOrg, initializePayment, recoverPass } = useOrg();
 
   const [org, setOrg] = useState<Organization | null>(null);
   const [isLoadingOrg, setIsLoadingOrg] = useState(true);
@@ -46,6 +51,10 @@ export default function MemberJoinScreen() {
   const [photoUri, setPhotoUri] = useState<string | null>(null);
   const [customFieldsData, setCustomFieldsData] = useState<Record<string, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // A member payment started earlier on this device that never verified
+  // (app killed / checkout died). Offer recovery instead of paying twice.
+  const [pendingPayment, setPendingPayment] = useState<PendingPayment | null>(null);
+  const [isRecovering, setIsRecovering] = useState(false);
 
   const handlePickPhoto = async () => {
     pauseAppLock(180000);
@@ -96,6 +105,79 @@ export default function MemberJoinScreen() {
       .finally(() => setIsLoadingOrg(false));
   }, [id, getOrgDetails, loadAttempt]);
 
+  useEffect(() => {
+    if (!org) return;
+    let cancelled = false;
+    getPendingPayment().then((pending) => {
+      if (!cancelled && pending?.kind === 'member' && pending.orgId === org.id) {
+        setPendingPayment(pending);
+        if (pending.email) setMemberEmail((prev) => prev || pending.email);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [org]);
+
+  const handleRecoverPass = async () => {
+    if (!org || !pendingPayment || isRecovering) return;
+    setIsRecovering(true);
+    try {
+      const result = await recoverPass(
+        org.id,
+        pendingPayment.reference,
+        memberEmail.trim() || pendingPayment.email,
+      );
+      setPendingPayment(null);
+      Alert.alert(
+        'Pass Recovered! 🎉',
+        `Your ${result.organization?.name || org.name} Pass has been added to your nascard Wallet. You were not charged again.`,
+        [{ text: 'View Card', onPress: () => router.replace(`/card/${result.card.id}` as any) }],
+      );
+    } catch (e: any) {
+      Alert.alert(
+        'Pass Not Recovered Yet',
+        `${e?.message || 'Recovery could not be confirmed.'}\n\nPayment reference: ${pendingPayment.reference}\nKeep this reference and do not pay again until this is resolved.`,
+      );
+    } finally {
+      setIsRecovering(false);
+    }
+  };
+
+  const startPaidJoin = async () => {
+    if (!org || isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      // initializePayment persists the pending reference before checkout
+      // opens and sends the photo + custom fields to the server.
+      const payInit = await initializePayment(org.id, memberEmail.trim(), org.membershipFee, memberName.trim(), {
+        inviteCode: inviteCode.trim(),
+        customFieldsData,
+        photoUri,
+      });
+      const authUrl = payInit.authorization_url || (payInit as any).authorizationUrl || '';
+      router.push({
+        pathname: '/org/payment' as any,
+        params: {
+          orgId: org.id,
+          authorizationUrl: authUrl,
+          reference: payInit.reference,
+          amount: String(org.membershipFee),
+          memberName: memberName.trim(),
+          memberEmail: memberEmail.trim(),
+          inviteCode: inviteCode.trim(),
+          photoUri: photoUri || '',
+          customFieldsData: JSON.stringify(customFieldsData),
+        },
+      });
+    } catch (e: any) {
+      console.error('💳 [CLAIM PASS ERROR]:', e);
+      Alert.alert('Payment Not Started', e?.message || 'Payment could not be started, so no charge was made. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleJoinSubmit = async () => {
     if (isSubmitting) return;
 
@@ -144,32 +226,22 @@ export default function MemberJoinScreen() {
       return;
     }
 
+    // Paid org → confirm the exact amount (charged in GHS) before any
+    // payment is initialized.
+    if (org && org.membershipFee > 0) {
+      Alert.alert(
+        'Confirm Payment',
+        `You will pay GH₵${org.membershipFee.toLocaleString()} (${(org.membershipFeeInterval || 'one_time').replace('_', ' ')}) for your ${org.name} pass.\n\nThis is charged in Ghana cedis (GHS) via Paystack — Mobile Money or card. Continue?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: `Pay GH₵${org.membershipFee.toLocaleString()}`, onPress: () => void startPaidJoin() },
+        ],
+      );
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      // Paid org → initialize Paystack, navigate to payment screen
-      if (org && org.membershipFee > 0) {
-        const payInit = await initializePayment(org.id, memberEmail.trim(), org.membershipFee, memberName.trim(), {
-          inviteCode: inviteCode.trim(),
-          customFieldsData,
-        });
-        const authUrl = payInit.authorization_url || (payInit as any).authorizationUrl || '';
-        setIsSubmitting(false);
-
-        router.push({
-          pathname: '/org/payment' as any,
-          params: {
-            orgId: org.id,
-            authorizationUrl: authUrl,
-            reference: payInit.reference,
-            memberName: memberName.trim(),
-            memberEmail: memberEmail.trim(),
-            inviteCode: inviteCode.trim(),
-            photoUri: photoUri || '',
-            customFieldsData: JSON.stringify(customFieldsData),
-          },
-        });
-        return;
-      }
 
       if (!org) {
         Alert.alert(
@@ -302,7 +374,43 @@ export default function MemberJoinScreen() {
               <Text style={styles.feePillText}>Free Digital Pass</Text>
             </View>
           )}
+          {formatInviteExpiry(org) ? (
+            <View style={[styles.feePill, { backgroundColor: 'rgba(255,255,255,0.2)', flexDirection: 'row', alignItems: 'center', gap: 6 }]}>
+              <Ionicons name="time-outline" size={14} color="#FFFFFF" />
+              <Text style={styles.feePillText}>{formatInviteExpiry(org)}</Text>
+            </View>
+          ) : null}
         </View>
+
+        {/* Unfinished payment recovery */}
+        {pendingPayment ? (
+          <View style={[styles.formCard, { backgroundColor: colors.card, borderColor: colors.primary }]}>
+            <Text style={[styles.formTitle, { color: colors.foreground }]}>Already paid for this pass?</Text>
+            <Text style={[styles.formSub, { color: colors.mutedForeground }]}>
+              A payment was started on this device and never finished verifying. If you completed
+              it, recover your pass here — do not pay again.
+            </Text>
+            <Text selectable style={{ fontSize: 12, fontFamily: 'Inter_600SemiBold', color: colors.foreground }}>
+              Payment reference: {pendingPayment.reference}
+            </Text>
+            <TouchableOpacity
+              style={[styles.claimBtn, { backgroundColor: colors.primary }]}
+              onPress={handleRecoverPass}
+              disabled={isRecovering}
+              accessibilityLabel="Recover my paid pass"
+              accessibilityRole="button"
+            >
+              {isRecovering ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Ionicons name="shield-checkmark-outline" size={20} color="#FFFFFF" />
+              )}
+              <Text style={styles.claimBtnText}>
+                {isRecovering ? 'Checking Payment...' : 'Recover My Pass'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
 
         {/* Member Details Form */}
         <View style={[styles.formCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
@@ -430,10 +538,25 @@ export default function MemberJoinScreen() {
           >
             <Ionicons name="card-outline" size={20} color="#FFFFFF" />
             <Text style={styles.claimBtnText}>
-              {isSubmitting ? 'Issuing Digital Pass...' : 'Claim Digital Pass'}
+              {isSubmitting
+                ? 'Issuing Digital Pass...'
+                : org.membershipFee > 0
+                  ? `Pay GH₵${org.membershipFee.toLocaleString()} & Claim Pass`
+                  : 'Claim Digital Pass'}
             </Text>
           </TouchableOpacity>
         </View>
+
+        <TouchableOpacity
+          onPress={() => router.push('/auth' as any)}
+          accessibilityLabel="Organization manager sign in"
+          accessibilityRole="button"
+          style={{ alignItems: 'center', paddingVertical: 8 }}
+        >
+          <Text style={{ color: colors.primary, fontFamily: 'Inter_600SemiBold', fontSize: 13 }}>
+            Organization manager? Sign in
+          </Text>
+        </TouchableOpacity>
       </ScrollView>
     </KeyboardAvoidingView>
   );

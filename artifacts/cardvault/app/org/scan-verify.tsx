@@ -123,8 +123,22 @@ export default function StaffScannerScreen() {
   };
 
   const handleManualVerify = async () => {
-    if (!manualCode.trim() || isVerifying) return;
-    await performVerify(manualCode.trim());
+    const code = manualCode.trim();
+    if (!code || isVerifying) return;
+    // Manual entry only works with the member's current signed QR code
+    // (nq1.…), which expires in about 60 seconds. Member codes and old
+    // static tokens are not accepted — do not grant access for them.
+    if (!code.startsWith('nq1.')) {
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      setVerificationResult({
+        valid: false,
+        reason: 'STATIC_QR_REVOKED',
+        message:
+          'That is not a current signed QR code. Member codes and old static tokens are no longer accepted — ask the member to open their pass in the app and scan the live QR code. Do not grant access.',
+      });
+      return;
+    }
+    await performVerify(code);
   };
 
   const handleResetScan = () => {
@@ -150,6 +164,20 @@ export default function StaffScannerScreen() {
   const bgBot = isValid ? '#064E3B' : '#7F1D1D';
   const member = verificationResult?.member;
   const org = verificationResult?.organization;
+  // Photo + custom fields as returned by the verify response (field
+  // names have varied: photoUri/photoUrl, customFieldsData/customFields).
+  const memberPhotoUri: string | null =
+    member?.photoUri || member?.photoUrl || member?.photo || member?.imageUri || null;
+  const rawCustomFields =
+    member?.customFieldsData || member?.customFields || member?.fields || null;
+  const memberCustomFields: [string, string][] =
+    rawCustomFields && typeof rawCustomFields === 'object'
+      ? Object.entries(rawCustomFields)
+          .filter(([k, v]) => v !== null && v !== undefined && String(v).trim() !== '' && !/token|secret|password|pin/i.test(k))
+          .map(([k, v]) => [k, typeof v === 'object' ? JSON.stringify(v) : String(v)])
+      : [];
+  const memberDisplayName = member?.memberName || member?.name || member?.displayName || 'Member';
+  const memberCodeSuffix = member?.id ? String(member.id).slice(-6) : null;
   const verifiedTime = verificationResult?.verifiedAt
     ? new Date(verificationResult.verifiedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -169,7 +197,7 @@ export default function StaffScannerScreen() {
         <View style={[StyleSheet.absoluteFillObject, styles.webFallback]}>
           <Ionicons name="scan-outline" size={72} color="#1E3A5F" />
           <Text style={styles.webFallbackText}>Gate Scanner Ready</Text>
-          <Text style={styles.webFallbackSub}>Point camera at the member's QR code{`\n`}or enter the code manually below. Verification needs a connection.</Text>
+          <Text style={styles.webFallbackSub}>Point camera at the member's live signed QR code{`\n`}or paste that signed code manually below. Verification needs a connection.</Text>
         </View>
       )}
 
@@ -257,8 +285,8 @@ export default function StaffScannerScreen() {
         <View style={styles.manualRow}>
           <TextInput
             style={styles.manualInput}
-            placeholder="Or enter Member Code / Token…"
-            accessibilityLabel="Member code or token"
+            placeholder="Or paste the signed QR code (nq1.…)…"
+            accessibilityLabel="Signed QR code from the member's live pass"
             placeholderTextColor="#64748B"
             value={manualCode}
             onChangeText={setManualCode}
@@ -278,6 +306,11 @@ export default function StaffScannerScreen() {
             <Text style={styles.verifyBtnText}>{isVerifying ? '…' : 'GO'}</Text>
           </TouchableOpacity>
         </View>
+        <Text style={{ color: 'rgba(255,255,255,0.65)', fontSize: 12, fontFamily: 'Inter_400Regular', textAlign: 'center', lineHeight: 17 }}>
+          Manual entry only works with the current signed QR code from the member's live
+          pass (starts with nq1., expires in about 60 seconds). Member codes and old
+          static tokens will be rejected.
+        </Text>
       </View>
 
       {/* Verification Result Modal */}
@@ -303,9 +336,9 @@ export default function StaffScannerScreen() {
               {member && (
                 <View style={styles.memberCard}>
                   <View style={styles.memberPhotoRow}>
-                    {member.photoUri ? (
+                    {memberPhotoUri ? (
                       <Image
-                        source={{ uri: member.photoUri }}
+                        source={{ uri: memberPhotoUri }}
                         style={[styles.memberPhoto, { borderColor: accentColor }]}
                         contentFit="cover"
                       />
@@ -315,7 +348,10 @@ export default function StaffScannerScreen() {
                       </View>
                     )}
                     <View style={styles.memberNameBlock}>
-                      <Text style={styles.memberName}>{member.memberName}</Text>
+                      <Text style={styles.memberName}>{memberDisplayName}</Text>
+                      {memberCodeSuffix ? (
+                        <Text style={styles.memberOrg}>Member code ····{memberCodeSuffix}</Text>
+                      ) : null}
                       {org?.name ? <Text style={styles.memberOrg}>{org.name}</Text> : null}
                       <View style={[styles.statusPill, { backgroundColor: isValid ? '#10B981' : '#EF4444' }]}>
                         <Text style={styles.statusPillText}>
@@ -327,16 +363,27 @@ export default function StaffScannerScreen() {
 
                   <View style={[styles.divider, { backgroundColor: `${accentColor}30` }]} />
 
-                  {member.customFieldsData && Object.keys(member.customFieldsData).length > 0 && (
+                  {memberCustomFields.length > 0 ? (
                     <View style={styles.fieldsGrid}>
-                      {Object.entries(member.customFieldsData).map(([k, v]) => (
+                      {memberCustomFields.map(([k, v]) => (
                         <View key={k} style={styles.fieldItem}>
                           <Text style={styles.fieldLabel}>{k}</Text>
-                          <Text style={styles.fieldVal}>{String(v)}</Text>
+                          <Text style={styles.fieldVal}>{v}</Text>
                         </View>
                       ))}
                     </View>
-                  )}
+                  ) : isValid ? (
+                    <Text style={{ color: 'rgba(255,255,255,0.55)', fontSize: 12, fontFamily: 'Inter_400Regular' }}>
+                      No custom fields were returned for this member — check the photo
+                      and name above against the person in front of you.
+                    </Text>
+                  ) : null}
+                  {member.expiresAt ? (
+                    <View style={styles.fieldItem}>
+                      <Text style={styles.fieldLabel}>Pass expires</Text>
+                      <Text style={styles.fieldVal}>{new Date(member.expiresAt).toLocaleDateString()}</Text>
+                    </View>
+                  ) : null}
 
                   <View style={styles.timestampRow}>
                     <Ionicons name="time-outline" size={13} color="rgba(255,255,255,0.5)" />
@@ -399,8 +446,8 @@ const styles = StyleSheet.create({
   resultMessage: { fontSize: 13, fontFamily: 'Inter_400Regular', color: 'rgba(255,255,255,0.75)', textAlign: 'center', lineHeight: 20 },
   memberCard: { backgroundColor: 'rgba(0,0,0,0.3)', borderRadius: 18, padding: 16, gap: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.07)' },
   memberPhotoRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
-  memberPhoto: { width: 68, height: 68, borderRadius: 34, borderWidth: 2.5 },
-  memberPhotoPlaceholder: { width: 68, height: 68, borderRadius: 34, borderWidth: 2.5, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.06)' },
+  memberPhoto: { width: 84, height: 84, borderRadius: 42, borderWidth: 2.5 },
+  memberPhotoPlaceholder: { width: 84, height: 84, borderRadius: 42, borderWidth: 2.5, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.06)' },
   memberNameBlock: { flex: 1, gap: 4 },
   memberName: { fontSize: 18, fontFamily: 'Inter_700Bold', color: '#FFFFFF' },
   memberOrg: { fontSize: 12, fontFamily: 'Inter_400Regular', color: 'rgba(255,255,255,0.6)' },

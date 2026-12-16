@@ -12,7 +12,12 @@ import {
 } from 'react-native';
 import { WebView, type WebViewNavigation } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { mergeServerOrg, useOrg } from '@/contexts/OrgContext';
+import {
+  clearPendingPayment,
+  mergeServerOrg,
+  savePendingPayment,
+  useOrg,
+} from '@/contexts/OrgContext';
 import { usePro } from '@/contexts/ProContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
@@ -41,6 +46,7 @@ export default function PaymentScreen() {
     customFieldsData: rawFields,
     orgTier,
     billingCycle,
+    amount,
   } = useLocalSearchParams<{
     orgId: string;
     authorizationUrl: string;
@@ -52,12 +58,13 @@ export default function PaymentScreen() {
     customFieldsData: string;
     orgTier: string;
     billingCycle: string;
+    amount: string;
   }>();
 
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { verifyPaymentAndJoin } = useOrg();
+  const { verifyPaymentAndJoin, recoverPass } = useOrg();
   const { setProActive } = usePro();
   const accessToken = useAuth()?.accessToken ?? null;
   const authHeaders: Record<string, string> = accessToken
@@ -70,6 +77,12 @@ export default function PaymentScreen() {
   const [webViewError, setWebViewError] = useState('');
   const [webViewLoading, setWebViewLoading] = useState(true);
   const verifyCalledRef = useRef(false);
+  const pollTickRef = useRef(0);
+  const recoveringRef = useRef(false);
+  const [isRecovering, setIsRecovering] = useState(false);
+  const [referenceCopied, setReferenceCopied] = useState(false);
+  const amountNum = amount ? parseFloat(amount) : NaN;
+  const isMemberPayment = !!orgId && orgId !== 'pro_pass' && !orgId.startsWith('org_plan_');
   const checkoutUrlValid = isValidCheckoutUrl(authorizationUrl) && !!reference;
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -85,6 +98,62 @@ export default function PaymentScreen() {
       .catch(() => console.log('⏳ [RENDER WARM-UP]: Server is waking up in background...'));
     return () => controller.abort();
   }, []);
+
+  // Persist the pending payment BEFORE the checkout is used, so recovery
+  // is possible if the app is killed mid-payment. Member payments are
+  // already persisted by initializePayment; this also covers org-plan
+  // and Pro checkouts created elsewhere.
+  React.useEffect(() => {
+    if (!reference || !orgId) return;
+    const kind = orgId === 'pro_pass' ? 'pro' : orgId.startsWith('org_plan_') ? 'org_plan' : 'member';
+    savePendingPayment({
+      reference,
+      orgId: kind === 'org_plan' ? orgId.replace('org_plan_', '') : orgId,
+      email: (memberEmail || '').trim().toLowerCase(),
+      kind,
+      memberName: memberName || undefined,
+      inviteCode: inviteCode || undefined,
+      amount: Number.isFinite(amountNum) ? amountNum : undefined,
+      createdAt: new Date().toISOString(),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reference, orgId]);
+
+  const handleCopyReference = async () => {
+    if (!reference) return;
+    try {
+      const Clipboard = await import('expo-clipboard');
+      await Clipboard.setStringAsync(reference);
+      setReferenceCopied(true);
+    } catch {}
+  };
+
+  // Member-payment recovery: ask the server to re-check this reference
+  // and issue the pass. Used by the error screen and the auto-poll.
+  const handleRecoverPass = async (silent = false) => {
+    if (!isMemberPayment || !reference || recoveringRef.current) return;
+    recoveringRef.current = true;
+    setIsRecovering(true);
+    try {
+      const result = await recoverPass(orgId, reference, memberEmail || '');
+      verifyCalledRef.current = true;
+      setError('');
+      setPaymentDone(true);
+      setTimeout(() => {
+        router.replace(result?.card?.id ? `/card/${result.card.id}` as any : '/(tabs)' as any);
+      }, 400);
+    } catch (e: any) {
+      if (!silent) {
+        setError(
+          e?.message ||
+            'Your pass could not be recovered yet. If you completed payment, wait a minute and try again — do not pay again.',
+        );
+      }
+    } finally {
+      recoveringRef.current = false;
+      setIsRecovering(false);
+    }
+  };
 
   // 30-second WebView timeout & background auto-verify poll
   React.useEffect(() => {
@@ -145,6 +214,15 @@ export default function PaymentScreen() {
               clearInterval(pollInterval);
               handleVerify(); // handleVerify owns setPaymentDone
             }
+          } else if (orgId) {
+            // Member payment: poll recovery every other tick (~8s),
+            // starting after the member has had time in checkout.
+            // recover-pass only issues once the server confirms the
+            // charge, so an unpaid reference simply errors silently.
+            pollTickRef.current += 1;
+            if (pollTickRef.current >= 3 && pollTickRef.current % 2 === 1) {
+              await handleRecoverPass(true);
+            }
           }
         } catch {}
       }, 4000);
@@ -159,6 +237,46 @@ export default function PaymentScreen() {
   }, [authorizationUrl, reference, paymentDone]);
 
   const topPad = Platform.OS === 'web' ? 67 : insets.top;
+
+  // Shown on checkout, error and fallback states: the amount being
+  // charged (GHS) and the reference needed for recovery/support.
+  const paymentMeta = reference ? (
+    <View
+      style={{
+        paddingHorizontal: 16,
+        paddingVertical: 8,
+        borderBottomWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.card,
+        gap: 2,
+      }}
+    >
+      {Number.isFinite(amountNum) && amountNum > 0 ? (
+        <Text style={{ fontSize: 13, fontFamily: 'Inter_700Bold', color: colors.foreground }}>
+          Amount: GH₵{amountNum.toLocaleString()} (charged in GHS via Paystack)
+        </Text>
+      ) : null}
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <Text
+          selectable
+          style={{ flex: 1, fontSize: 12, fontFamily: 'Inter_400Regular', color: colors.mutedForeground }}
+        >
+          Payment reference: {reference}
+        </Text>
+        <TouchableOpacity
+          onPress={handleCopyReference}
+          accessibilityLabel="Copy payment reference"
+          accessibilityRole="button"
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 4 }}
+        >
+          <Ionicons name={referenceCopied ? 'checkmark' : 'copy-outline'} size={15} color={colors.primary} />
+          <Text style={{ fontSize: 12, fontFamily: 'Inter_600SemiBold', color: colors.primary }}>
+            {referenceCopied ? 'Copied' : 'Copy'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  ) : null;
 
   // A success-looking URL is only a hint to ask the server. It is never
   // proof of payment: Pro/org tiers/passes activate solely on the
@@ -218,6 +336,7 @@ export default function PaymentScreen() {
         if (data?.valid) {
           const activated = await setProActive(memberEmail, reference);
           if (activated) {
+            await clearPendingPayment(reference);
             setPaymentDone(true);
             setTimeout(() => router.replace('/(tabs)/profile' as any), 400);
             return;
@@ -297,6 +416,7 @@ export default function PaymentScreen() {
             else list.push(merged);
             await AsyncStorage.setItem('@nascard:managed_orgs', JSON.stringify(list));
           }
+          await clearPendingPayment(reference);
           setPaymentDone(true);
           setTimeout(() => router.replace(`/org/manage/${cleanOrgId}` as any), 400);
           return;
@@ -362,6 +482,7 @@ export default function PaymentScreen() {
           <Text style={[styles.topTitle, { color: colors.foreground }]}>Complete Payment</Text>
           <View style={{ width: 24 }} />
         </View>
+        {paymentMeta}
 
         <View style={styles.webFallbackContainer}>
           <Ionicons name="card" size={48} color={colors.primary} />
@@ -399,6 +520,7 @@ export default function PaymentScreen() {
           <Text style={{ color: colors.foreground, fontSize: 12, fontFamily: 'Inter_600SemiBold' }}>Cancel</Text>
         </TouchableOpacity>
       </View>
+      {paymentMeta}
 
       {/* Verifying overlay */}
       {(isVerifying || paymentDone) && (
@@ -415,6 +537,36 @@ export default function PaymentScreen() {
         <View style={styles.errorContainer}>
           <Ionicons name="alert-circle" size={32} color="#EF4444" />
           <Text style={styles.errorText}>{error}</Text>
+          {reference ? (
+            <Text
+              selectable
+              style={{ fontSize: 12, fontFamily: 'Inter_600SemiBold', color: colors.foreground, textAlign: 'center' }}
+            >
+              Payment reference: {reference}
+            </Text>
+          ) : null}
+          <Text style={{ fontSize: 12, fontFamily: 'Inter_400Regular', color: colors.mutedForeground, textAlign: 'center' }}>
+            If you were charged, do not pay again — recover your pass or contact support with the
+            reference above.
+          </Text>
+          {isMemberPayment ? (
+            <TouchableOpacity
+              style={[styles.verifyBtn, { backgroundColor: colors.primary }]}
+              accessibilityLabel="Recover my paid pass"
+              accessibilityRole="button"
+              disabled={isRecovering}
+              onPress={() => handleRecoverPass(false)}
+            >
+              {isRecovering ? (
+                <ActivityIndicator size="small" color={colors.primaryForeground} />
+              ) : (
+                <Ionicons name="shield-checkmark-outline" size={18} color={colors.primaryForeground} />
+              )}
+              <Text style={[styles.verifyBtnText, { color: colors.primaryForeground }]}>
+                {isRecovering ? 'Checking Payment...' : 'Recover My Pass'}
+              </Text>
+            </TouchableOpacity>
+          ) : null}
           <TouchableOpacity
             style={[styles.verifyBtn, { backgroundColor: colors.primary }]}
             accessibilityLabel="Verify payment again"

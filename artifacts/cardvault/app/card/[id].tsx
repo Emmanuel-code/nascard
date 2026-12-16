@@ -4,11 +4,12 @@ import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import QRCode from 'react-native-qrcode-svg';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BarcodeDisplay } from '@/components/BarcodeDisplay';
 import { BarcodeModal } from '@/components/BarcodeModal';
 import { PrivacyField } from '@/components/PrivacyField';
 import {
+  ActivityIndicator,
   Dimensions,
   FlatList,
   Modal,
@@ -27,11 +28,10 @@ import { useCards } from '@/contexts/CardContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
 import type { SharedCardPayload } from '@/app/share/[token]';
-import { createShareLink, revokeShareLink } from '@/lib/shareLinks';
+import { API_BASE_URL, createShareLink, revokeShareLink } from '@/lib/shareLinks';
 import type { Card } from '@/types/card';
 import { formatExpiry, getDaysUntilExpiry, getExpiryStatus } from '@/types/card';
 
-import { SecurityQRModal } from '@/components/SecurityQRModal';
 
 const { width } = Dimensions.get('window');
 
@@ -68,6 +68,207 @@ const SHARE_EXPIRY_OPTIONS = [
   { label: '24 hours', hours: 24 },
   { label: '3 days', hours: 72 },
 ];
+
+// Signed rolling gate-pass QR for organization passes.
+//
+// The card's static verificationToken is a live credential: it is only
+// ever sent to the server (POST /organizations/:id/qr-token
+// { memberId, verificationToken }) and is NEVER rendered as a QR code or
+// as plain text. What is shown is the short-lived (60s) server-signed
+// token returned by that call, refreshed before it expires. There is no
+// static/offline fallback QR: while loading, or if the server cannot be
+// reached, the honest state is shown instead of a scannable code.
+function SignedGatePassQR({
+  card,
+  accessToken,
+  size = 180,
+  active = true,
+}: {
+  card: Card;
+  accessToken: string | null;
+  size?: number;
+  active?: boolean;
+}) {
+  const colors = useColors();
+  const [signedToken, setSignedToken] = useState<string | null>(null);
+  const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(Date.now());
+  const generationRef = useRef(0);
+
+  const orgId = card.orgId;
+  const verificationToken = card.verificationToken;
+  const memberId = (card as any).memberId as string | undefined;
+
+  const fetchSignedToken = useCallback(async () => {
+    if (!orgId || !verificationToken) {
+      setStatus('error');
+      setErrorMessage(
+        'This pass has no server verification credential on this device, so no gate QR can be shown. Re-claim the pass from your organization invite.',
+      );
+      return;
+    }
+    const generation = ++generationRef.current;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+      let res: Response;
+      try {
+        res = await fetch(`${API_BASE_URL}/organizations/${encodeURIComponent(orgId)}/qr-token`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
+          // memberId falls back to the card id for older issued cards;
+          // the server then looks the member up by verificationToken.
+          body: JSON.stringify({ memberId: memberId || card.id, verificationToken }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      const json = await res.json().catch(() => null);
+      const token = json?.token || json?.qrToken || json?.signedToken;
+      if (!res.ok || !token || typeof token !== 'string') {
+        throw new Error(json?.error || 'The server did not issue a signed QR code.');
+      }
+      if (generation !== generationRef.current) return;
+      const expiryRaw = json?.expiresAt;
+      const expiryMs =
+        typeof expiryRaw === 'number'
+          ? expiryRaw < 1e12
+            ? expiryRaw * 1000
+            : expiryRaw
+          : typeof expiryRaw === 'string'
+            ? Date.parse(expiryRaw)
+            : typeof json?.expiresInSeconds === 'number'
+              ? Date.now() + json.expiresInSeconds * 1000
+              : Date.now() + 60000;
+      setSignedToken(token);
+      setExpiresAtMs(expiryMs && !isNaN(expiryMs) ? expiryMs : Date.now() + 60000);
+      setErrorMessage(null);
+      setStatus('ready');
+    } catch (e: any) {
+      if (generation !== generationRef.current) return;
+      // Keep a still-valid token on screen until it expires; after that
+      // show the honest offline/error state — never a static fallback.
+      setStatus((prev) => (prev === 'ready' ? 'ready' : 'error'));
+      setErrorMessage(
+        e?.name === 'AbortError'
+          ? 'The server took too long to respond. No QR code is shown until a signed one arrives — check your connection and retry.'
+          : e?.message ||
+              'Could not reach the server for a signed QR code. No QR code is shown offline — reconnect and retry.',
+      );
+    }
+  }, [orgId, verificationToken, memberId, card.id, accessToken]);
+
+  // Fetch on mount / when re-activated, then refresh every 45s — before
+  // the 60s server expiry.
+  useEffect(() => {
+    if (!active) return;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    const run = async () => {
+      await fetchSignedToken();
+      if (cancelled) return;
+      refreshTimer = setTimeout(run, 45000);
+    };
+    run();
+    return () => {
+      cancelled = true;
+      generationRef.current++;
+      if (refreshTimer) clearTimeout(refreshTimer);
+    };
+  }, [active, fetchSignedToken]);
+
+  // 1s tick for the countdown; drop the token the moment it expires so
+  // an expired (screenshot-able) code is never left on screen.
+  useEffect(() => {
+    if (!active) return;
+    const interval = setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (expiresAtMs && now >= expiresAtMs) {
+        setSignedToken(null);
+        setExpiresAtMs(null);
+        setStatus('loading');
+        fetchSignedToken();
+      }
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [active, expiresAtMs, fetchSignedToken]);
+
+  const secondsLeft = expiresAtMs
+    ? Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000))
+    : null;
+  const memberCodeSuffix = (memberId || card.id || '').slice(-6);
+
+  return (
+    <View style={{ alignItems: 'center', gap: 10 }}>
+      {status === 'ready' && signedToken ? (
+        <View style={{ padding: 16, borderRadius: 12, backgroundColor: '#fff' }}>
+          <QRCode value={signedToken} size={size} color="#111" backgroundColor="#ffffff" />
+        </View>
+      ) : (
+        <View
+          style={{
+            width: size + 32,
+            minHeight: size + 32,
+            padding: 16,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderStyle: 'dashed',
+            borderColor: colors.border,
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 10,
+          }}
+        >
+          {status === 'loading' ? (
+            <>
+              <ActivityIndicator size="large" color={colors.primary} />
+              <Text style={{ color: colors.mutedForeground, fontSize: 13, textAlign: 'center', fontFamily: 'Inter_400Regular' }}>
+                Requesting a signed QR code from the server…
+              </Text>
+            </>
+          ) : (
+            <>
+              <Ionicons name="cloud-offline-outline" size={32} color={colors.expired} />
+              <Text style={{ color: colors.mutedForeground, fontSize: 13, textAlign: 'center', fontFamily: 'Inter_400Regular', lineHeight: 19 }}>
+                {errorMessage || 'No signed QR code available right now.'}
+              </Text>
+              <TouchableOpacity
+                onPress={fetchSignedToken}
+                accessibilityLabel="Retry fetching signed QR code"
+                accessibilityRole="button"
+                style={{ backgroundColor: colors.primary, paddingHorizontal: 18, paddingVertical: 10, borderRadius: 10 }}
+              >
+                <Text style={{ color: colors.primaryForeground, fontFamily: 'Inter_600SemiBold', fontSize: 13 }}>Retry</Text>
+              </TouchableOpacity>
+            </>
+          )}
+        </View>
+      )}
+      <Text style={{ color: colors.mutedForeground, fontSize: 12, textAlign: 'center', fontFamily: 'Inter_400Regular' }}>
+        {status === 'ready' && secondsLeft !== null
+          ? `Server-signed QR · expires in ${secondsLeft}s · refreshes automatically`
+          : 'Signed QR codes need a connection — there is no offline code.'}
+      </Text>
+      {memberCodeSuffix ? (
+        <Text style={{ color: colors.mutedForeground, fontSize: 12, fontFamily: 'Inter_500Medium' }}>
+          Member code ····{memberCodeSuffix}
+        </Text>
+      ) : null}
+      {status === 'ready' && errorMessage ? (
+        <Text style={{ color: colors.warning, fontSize: 12, textAlign: 'center', fontFamily: 'Inter_400Regular' }}>
+          Refresh failed — this code stops working when the countdown ends.
+        </Text>
+      ) : null}
+    </View>
+  );
+}
 
 export default function CardDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -131,6 +332,14 @@ export default function CardDetailScreen() {
     status === 'expired' ? colors.expired : status === 'expiring' ? colors.warning : colors.verified;
 
   const images = [card.frontImageUri, card.backImageUri].filter(Boolean) as string[];
+  // Organization passes carry a static verificationToken (also stored as
+  // barcodeValue by the server). It is a live credential: never render
+  // it as a barcode/QR or plain text, and never export it in a slip.
+  const isOrgPass = Boolean(card.orgId);
+  const hasVerificationCredential = Boolean(card.orgId && card.verificationToken);
+  const barcodeIsSecret = Boolean(
+    isOrgPass || (card.verificationToken && card.barcodeValue === card.verificationToken),
+  );
 
   // Minimal payload only: no image URIs, no notes, no barcode value.
   const sharePayload: SharedCardPayload = {
@@ -256,12 +465,14 @@ export default function CardDetailScreen() {
         card.idNumber ? `ID NUMBER:    ${card.idNumber}` : '',
         card.expiryDate ? `EXPIRY DATE:  ${card.expiryDate}` : '',
         `CATEGORY:     ${card.cardType.toUpperCase()}`,
-        card.barcodeValue ? `BARCODE:      ${card.barcodeValue} (${card.barcodeFormat?.toUpperCase()})` : '',
+        card.barcodeValue && !barcodeIsSecret ? `BARCODE:      ${card.barcodeValue} (${card.barcodeFormat?.toUpperCase()})` : '',
         card.notes ? `NOTES:        ${card.notes}` : '',
         ``,
-        `STATUS:       Verified Active in nascard Vault`,
+        `STATUS:       ${(card.status || 'active').toUpperCase()}`,
         `TIMESTAMP:    ${new Date().toLocaleString()}`,
-        `VERIFICATION: https://nascard.app/verify/${card.id}`,
+        isOrgPass
+          ? 'VERIFICATION: Show the live signed QR in the nascard app at check-in (this slip alone does not grant access).'
+          : '',
       ].filter(Boolean).join('\n');
 
       if (Platform.OS === 'web') {
@@ -320,7 +531,7 @@ export default function CardDetailScreen() {
       >
         {/* 3D Digital Card Pass */}
         <View style={{ alignItems: 'center', marginVertical: 12 }}>
-          <WalletCard3D card={card} onPress={() => setBarcodeModalVisible(true)} />
+          <WalletCard3D card={card} onPress={() => (isOrgPass ? setSecurityQrVisible(true) : setBarcodeModalVisible(true))} />
         </View>
 
         {/* Full Photo Viewer Trigger */}
@@ -369,7 +580,9 @@ export default function CardDetailScreen() {
 
           {/* Custom Org Fields */}
           {card.customFields
-            ? Object.entries(card.customFields).map(([key, val]) => (
+            ? Object.entries(card.customFields)
+                .filter(([key]) => !/token|secret|password|pin/i.test(key))
+                .map(([key, val]) => (
               <View key={key} style={styles.field}>
                 <Text style={[styles.fieldLabel, { color: colors.mutedForeground }]}>{key}</Text>
                 <Text style={[styles.fieldValue, { color: colors.foreground }]}>{String(val)}</Text>
@@ -420,8 +633,29 @@ export default function CardDetailScreen() {
           ) : null}
         </View>
 
-        {/* Barcode */}
-        {card.barcodeValue ? (
+        {/* Gate pass QR (org) / Barcode (personal). The static
+            verificationToken is never shown here. */}
+        {isOrgPass ? (
+          <View
+            style={[styles.barcodeCard, { backgroundColor: colors.card, borderColor: colors.border }]}
+          >
+            <View style={styles.barcodeTitleRow}>
+              <Text style={[styles.barcodeTitle, { color: colors.mutedForeground }]}>Gate Pass QR</Text>
+              <View style={[styles.expandBadge, { backgroundColor: colors.primary + '18' }]}>
+                <Ionicons name="shield-checkmark-outline" size={13} color={colors.primary} />
+                <Text style={[styles.expandBadgeText, { color: colors.primary }]}>Signed · 60 seconds</Text>
+              </View>
+            </View>
+            {hasVerificationCredential ? (
+              <SignedGatePassQR card={card} accessToken={accessToken} active={!securityQrVisible} />
+            ) : (
+              <Text style={{ color: colors.mutedForeground, fontSize: 13, textAlign: 'center', fontFamily: 'Inter_400Regular', lineHeight: 19 }}>
+                This pass has no server verification credential on this device, so no gate QR
+                can be shown. Re-claim the pass from your organization invite.
+              </Text>
+            )}
+          </View>
+        ) : card.barcodeValue && !barcodeIsSecret ? (
           <TouchableOpacity
             onPress={async () => {
               await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -457,14 +691,25 @@ export default function CardDetailScreen() {
           <TouchableOpacity
             onPress={async () => {
               await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
-              setSecurityQrVisible(true);
+              if (isOrgPass) setSecurityQrVisible(true);
+              else if (card.barcodeValue && !barcodeIsSecret) setBarcodeModalVisible(true);
             }}
-            style={[styles.verifyBtn, { backgroundColor: colors.primary }]}
+            disabled={!isOrgPass && !(card.barcodeValue && !barcodeIsSecret)}
+            accessibilityLabel={isOrgPass ? 'Show gate pass QR code' : 'Show card barcode'}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: !isOrgPass && !(card.barcodeValue && !barcodeIsSecret) }}
+            style={[
+              styles.verifyBtn,
+              {
+                backgroundColor: colors.primary,
+                opacity: !isOrgPass && !(card.barcodeValue && !barcodeIsSecret) ? 0.5 : 1,
+              },
+            ]}
             activeOpacity={0.85}
           >
             <Ionicons name="shield-checkmark" size={20} color={colors.primaryForeground} />
             <Text style={[styles.verifyBtnText, { color: colors.primaryForeground }]}>
-              Show Gate Pass QR 🛡️
+              {isOrgPass ? 'Show Gate Pass QR 🛡️' : 'Show Card Barcode'}
             </Text>
           </TouchableOpacity>
 
@@ -479,38 +724,28 @@ export default function CardDetailScreen() {
 
         {/* Quick Utility Actions: Digital Wallet Pass, NFC Beam & Print Slip */}
         <View style={styles.quickUtilityRow}>
+          {/* Wallet export and NFC presentment are not built yet —
+              honest disabled states, never a fake success. */}
           <TouchableOpacity
-            onPress={async () => {
-              await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-              showCustomAlert(
-                'Digital Wallet Pass 🎟️',
-                `Ready to export "${card.title}" to Apple Wallet (.pkpass) & Google Wallet.\n\nCard ID: ${card.idNumber || card.id}\nStatus: Verified Active`,
-                [{ text: 'Done' }],
-                { type: 'info', icon: 'wallet' },
-              );
-            }}
-            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
-            activeOpacity={0.8}
+            disabled
+            accessibilityLabel="Add to Wallet, not available yet"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: true }}
+            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border, opacity: 0.5 }]}
           >
-            <Ionicons name="wallet-outline" size={16} color={colors.primary} />
-            <Text style={[styles.utilityBtnText, { color: colors.foreground }]}>Wallet</Text>
+            <Ionicons name="wallet-outline" size={16} color={colors.mutedForeground} />
+            <Text style={[styles.utilityBtnText, { color: colors.mutedForeground }]}>Wallet</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={async () => {
-              await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
-              showCustomAlert(
-                'NFC Tap-to-Present 📡',
-                `Broadcasting "${card.title}" credentials via Near-Field Communication.\nHold phone near a compatible turnstile or card scanner.`,
-                [{ text: 'Cancel Beacon', style: 'cancel' }],
-                { type: 'warning', icon: 'radio' },
-              );
-            }}
-            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
-            activeOpacity={0.8}
+            disabled
+            accessibilityLabel="NFC Beam, not available yet"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: true }}
+            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border, opacity: 0.5 }]}
           >
-            <Ionicons name="radio-outline" size={16} color={colors.verified} />
-            <Text style={[styles.utilityBtnText, { color: colors.foreground }]}>NFC Beam</Text>
+            <Ionicons name="radio-outline" size={16} color={colors.mutedForeground} />
+            <Text style={[styles.utilityBtnText, { color: colors.mutedForeground }]}>NFC Beam</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -524,12 +759,19 @@ export default function CardDetailScreen() {
         </View>
 
         <Text style={[styles.verifyHint, { color: colors.mutedForeground }]}>
-          Tap to show a secure 60-second QR code to guards · Auto-refreshes to prevent screenshots
+          {isOrgPass
+            ? 'Show the live signed QR code to guards · It expires in 60 seconds and refreshes automatically · Screenshots will not work'
+            : 'Apple/Google Wallet export and NFC presentment are not available yet.'}
         </Text>
+        {isOrgPass ? (
+          <Text style={[styles.verifyHint, { color: colors.mutedForeground }]}>
+            Apple/Google Wallet export and NFC presentment are not available yet.
+          </Text>
+        ) : null}
       </ScrollView>
 
       {/* Barcode full-screen modal */}
-      {card.barcodeValue ? (
+      {card.barcodeValue && !barcodeIsSecret ? (
         <BarcodeModal
           visible={barcodeModalVisible}
           onClose={() => setBarcodeModalVisible(false)}
@@ -539,12 +781,38 @@ export default function CardDetailScreen() {
         />
       ) : null}
 
-      {/* 60s Zero-Knowledge Security QR Modal */}
-      <SecurityQRModal
-        card={card}
+      {/* Full-screen signed gate-pass QR (no static fallback) */}
+      <Modal
         visible={securityQrVisible}
-        onClose={() => setSecurityQrVisible(false)}
-      />
+        transparent
+        animationType="slide"
+        onRequestClose={() => setSecurityQrVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setSecurityQrVisible(false)}
+        />
+        <View style={[styles.modalSheet, { backgroundColor: colors.card, paddingBottom: bottomPad + 24 }]}>
+          <View style={[styles.modalHandle, { backgroundColor: colors.border }]} />
+          <Text style={[styles.modalTitle, { color: colors.foreground }]}>Gate Pass QR</Text>
+          <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+            Show this live code at check-in. It is signed by the server, expires in 60
+            seconds, and refreshes automatically.
+          </Text>
+          {securityQrVisible && hasVerificationCredential ? (
+            <SignedGatePassQR card={card} accessToken={accessToken} size={220} />
+          ) : (
+            <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+              This pass has no server verification credential on this device, so no gate QR
+              can be shown. Re-claim the pass from your organization invite.
+            </Text>
+          )}
+          <TouchableOpacity onPress={() => setSecurityQrVisible(false)} style={styles.dismissBtn}>
+            <Text style={[styles.dismissText, { color: colors.mutedForeground }]}>Done</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
 
       {/* Share modal */}
       <Modal

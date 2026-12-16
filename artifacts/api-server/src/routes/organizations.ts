@@ -14,6 +14,7 @@ export { normalizeOrgName };
 import {
   authenticateSupabaseJwt,
   constantTimeEqual,
+  emailNotConfirmedBody,
   createRateLimiter,
   hashManagerPin,
   isWeakPin,
@@ -84,7 +85,11 @@ export interface OrganizationPayoutRecord {
 export interface Organization {
   id: string;
   name: string;
-  category: "gym" | "school" | "club" | "corporate" | "community";
+  category: "gym" | "school" | "club" | "corporate" | "community" | "church" | "event";
+  /** Only "GHS" is supported; anything else is rejected honestly. */
+  currency?: string;
+  /** Reference of the org-plan payment that granted the current tier. */
+  currentPlanReference?: string | null;
   description: string;
   location: string;
   managerName: string;
@@ -242,16 +247,54 @@ function sanitizeCustomFieldSchema(value: unknown): CustomFieldSchema[] {
   return out;
 }
 
+const MAX_PHOTO_DATA_URI_CHARS = 450_000;
+
 function sanitizePhotoUri(value: unknown): string | null {
   if (typeof value !== "string" || !value) return null;
-  // Local file URIs / https URLs only, length-capped. No giant data: blobs
-  // into the database via this field.
+  // Client sends file:// photos as base64 data URIs (512px JPEG,
+  // capped ~400k chars). Accept only jpeg/png base64, hard-capped;
+  // every other data: type (svg/html/...) is rejected.
+  if (value.startsWith("data:")) {
+    if (value.length > MAX_PHOTO_DATA_URI_CHARS) return null;
+    return /^data:image\/(jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(value)
+      ? value
+      : null;
+  }
+  // Local file URIs / https URLs, length-capped.
   if (value.length > 2_048) return null;
   if (/^(https:\/\/|file:\/\/|content:\/\/|ph:\/\/|assets-library:\/\/)/.test(value)) {
     return value;
   }
   return null;
 }
+
+/**
+ * Photo for Paystack metadata: data URIs are far too large for
+ * Paystack metadata limits, so only short URIs travel there. The full
+ * photo is kept in the payments-ledger metadata instead, and the
+ * grant falls back to it (webhook/recover paths).
+ */
+function photoUriForPaystackMetadata(photoUri: string | null): string | null {
+  return photoUri && photoUri.length <= 2_048 ? photoUri : null;
+}
+
+/** A supplied-but-invalid photo is a 400, never silently dropped. */
+function photoInputError(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  return sanitizePhotoUri(value)
+    ? null
+    : "Photo must be an https/device image URI or a jpeg/png base64 data URI (max 450000 characters).";
+}
+
+/** Honest currency gate: nascard org payments are GHS-only today. */
+function nonGhsCurrency(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  const currency = cappedString(value, 10).toUpperCase();
+  return currency === "GHS" ? null : currency || "unknown";
+}
+
+const NON_GHS_ERROR =
+  "nascard organizations currently support GHS (Ghana cedi) payments only. This currency is not supported yet, so no organization or checkout was created.";
 
 function randomId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(12).toString("hex")}`;
@@ -328,6 +371,8 @@ function mapOrgFromDB(row: any): Organization {
     idGenerationMode: row.id_generation_mode,
     memberLimit: finiteNumber(row.member_limit) || TIER_MEMBER_LIMITS.starter,
     activeMemberCount: finiteNumber(row.active_member_count),
+    currency: typeof row.currency === "string" && row.currency ? row.currency : "GHS",
+    currentPlanReference: row.current_plan_reference ?? null,
     inviteCode: row.invite_code,
     inviteExpiresAt: row.invite_expires_at ?? null,
     createdAt: row.created_at,
@@ -369,6 +414,10 @@ function mapOrgToDB(org: Organization): any {
     id_generation_mode: org.idGenerationMode,
     member_limit: org.memberLimit,
     active_member_count: org.activeMemberCount,
+    // currency / current_plan_reference intentionally not written here:
+    // creation is GHS-only starter, and pre-migration DBs may lack the
+    // columns. grantOrgTier sets current_plan_reference with a
+    // missing-column fallback.
     invite_code: org.inviteCode,
     invite_expires_at: org.inviteExpiresAt ?? undefined,
     name_normalized: normalizeOrgName(org.name),
@@ -475,6 +524,9 @@ function publicOrgDTO(org: Organization) {
     idGenerationMode: org.idGenerationMode,
     memberLimit: effectiveMemberLimit(org),
     activeMemberCount: org.activeMemberCount,
+    currency: org.currency ?? "GHS",
+    // Expiry only — the invite code itself stays manager/invitee-only.
+    inviteExpiresAt: org.inviteExpiresAt ?? null,
     createdAt: org.createdAt,
   };
 }
@@ -492,9 +544,15 @@ function managerOrgDTO(org: Organization) {
     managerName: org.managerName,
     managerEmail: org.managerEmail,
     ownershipClaimed: Boolean(org.managerUserId),
+    // Dashboard aliases (same numbers, explicit names): balance is the
+    // net balance, member counts are ACTIVE members only.
+    balance: org.netBalance ?? 0,
+    grossRevenue: org.totalGrossRevenue ?? 0,
+    netBalance: org.netBalance,
+    memberCount: org.activeMemberCount,
+    activeMemberCount: org.activeMemberCount,
     totalGrossRevenue: org.totalGrossRevenue,
     platformFeeCollected: org.platformFeeCollected,
-    netBalance: org.netBalance,
     totalWithdrawn: org.totalWithdrawn,
     payoutBankDetails: org.payoutBankDetails
       ? {
@@ -516,7 +574,11 @@ function rosterMemberDTO(member: OrgMember) {
   return rest;
 }
 
-/** Gate-scanner view: no token, no payment ref, no member email. */
+/**
+ * Gate-scanner view (manager-authenticated, org-bound route only): no
+ * token, no payment ref, no member email — but photo + custom fields
+ * ARE included so the gate can visually match the person to the pass.
+ */
 function verifyMemberDTO(member: OrgMember) {
   return {
     id: member.id,
@@ -526,6 +588,8 @@ function verifyMemberDTO(member: OrgMember) {
     status: member.status,
     joinedAt: member.joinedAt,
     expiresAt: member.expiresAt,
+    photoUri: member.photoUri ?? null,
+    customFieldsData: member.customFieldsData,
   };
 }
 
@@ -713,6 +777,8 @@ interface PaystackTx {
   status?: string;
   reference?: string;
   amount?: number;
+  /** Paystack's own fee for this transaction, in pesewas, when reported. */
+  fees?: number;
   currency?: string;
   customer?: { email?: string; first_name?: string };
   metadata?: Record<string, unknown> | string;
@@ -845,6 +911,65 @@ function isMissingTableError(error: { code?: string; message?: string } | null):
   );
 }
 
+/**
+ * Claim outcome detail. "duplicate-same" carries the ledger status so
+ * callers can tell a fresh in-flight claim (409, retry) from a stale
+ * claim whose owner crashed (taken over here, grant proceeds), an
+ * already-successful grant (idempotent re-grant/recovery proceeds),
+ * and a refunded/disputed payment (never grantable again).
+ */
+interface PaymentClaimInfo {
+  claim: PaymentClaim;
+  status?: string;
+  amountPesewas?: number;
+  metadata: Record<string, unknown>;
+  tookOver?: boolean;
+}
+
+const STALE_CLAIM_MS = 30_000;
+
+async function fetchLedgerRow(
+  reference: string,
+  throwOnError = false,
+): Promise<any | null> {
+  const { data, error } = await db
+    .from("payments")
+    .select("*")
+    .eq("paystack_reference", reference)
+    .maybeSingle();
+  if (error) {
+    if (throwOnError && !isMissingTableError(error)) {
+      throw new Error(`payments ledger read failed (${error.code ?? "unknown"})`);
+    }
+    return null;
+  }
+  return data ?? null;
+}
+
+function ledgerMetadata(row: any): Record<string, unknown> {
+  return row && isRecord(row.metadata) ? row.metadata : {};
+}
+
+/** Update a ledger row, tolerating a pre-migration missing updated_at. */
+async function updatePaymentRow(
+  reference: string,
+  patch: Record<string, unknown>,
+): Promise<{ code?: string; message?: string } | null> {
+  const withStamp = { ...patch, updated_at: new Date().toISOString() };
+  const { error } = await db
+    .from("payments")
+    .update(withStamp)
+    .eq("paystack_reference", reference);
+  if (error && isMissingTableError(error) && "updated_at" in withStamp) {
+    const { error: retryError } = await db
+      .from("payments")
+      .update(patch)
+      .eq("paystack_reference", reference);
+    return retryError ?? null;
+  }
+  return error ?? null;
+}
+
 async function claimPaymentReference(input: {
   reference: string;
   kind: PaymentKind;
@@ -852,7 +977,7 @@ async function claimPaymentReference(input: {
   email: string;
   orgId?: string;
   metadata?: Record<string, unknown>;
-}): Promise<PaymentClaim> {
+}): Promise<PaymentClaimInfo> {
   const { error } = await db.from("payments").insert({
     paystack_reference: input.reference,
     kind: input.kind,
@@ -863,28 +988,92 @@ async function claimPaymentReference(input: {
     status: "claimed",
     metadata: input.metadata ?? {},
   });
-  if (!error) return "recorded";
+  if (!error) return { claim: "recorded", status: "claimed", metadata: input.metadata ?? {} };
 
   if (error.code === "23505") {
-    // Unique violation: someone claimed this reference first. Same grant
-    // or replay? Compare the stored identity.
-    const { data: existing } = await db
-      .from("payments")
-      .select("kind, email, org_id")
-      .eq("paystack_reference", input.reference)
-      .maybeSingle();
+    // Unique violation: someone claimed/initialized this reference
+    // first. Same grant or replay? Compare the stored identity.
+    const existing = await fetchLedgerRow(input.reference);
     if (
-      existing &&
-      existing.kind === input.kind &&
-      normalizeEmail(existing.email) === input.email &&
-      (existing.org_id ?? null) === (input.orgId ?? null)
+      !existing ||
+      existing.kind !== input.kind ||
+      normalizeEmail(existing.email) !== input.email ||
+      (existing.org_id ?? null) !== (input.orgId ?? null)
     ) {
-      return "duplicate-same";
+      console.warn(
+        `[PAYMENTS] Reference replay rejected: already claimed for a different grant (kind=${input.kind}).`,
+      );
+      return { claim: "duplicate-different", metadata: {} };
     }
-    console.warn(
-      `[PAYMENTS] Reference replay rejected: already claimed for a different grant (kind=${input.kind}).`,
-    );
-    return "duplicate-different";
+    const status = String(existing.status ?? "");
+    const info: PaymentClaimInfo = {
+      claim: "duplicate-same",
+      status,
+      amountPesewas: isPositiveIntPesewas(existing.amount_pesewas)
+        ? existing.amount_pesewas
+        : undefined,
+      metadata: ledgerMetadata(existing),
+    };
+
+    // Initialized at checkout: this grant attempt becomes the owner via
+    // a conditional transition. A concurrent attempt loses and retries.
+    if (status === "initialized") {
+      const now = new Date().toISOString();
+      const { data: won } = await db
+        .from("payments")
+        .update({
+          status: "claimed",
+          claimed_at: now,
+          updated_at: now,
+          // Merge without letting null/empty grant-time values erase
+          // initialize-time data (e.g. the ledger-stored photo).
+          metadata: {
+            ...info.metadata,
+            ...Object.fromEntries(
+              Object.entries(input.metadata ?? {}).filter(
+                ([, v]) =>
+                  v !== null &&
+                  v !== undefined &&
+                  !(isRecord(v) && Object.keys(v).length === 0),
+              ),
+            ),
+          },
+        })
+        .eq("paystack_reference", input.reference)
+        .eq("status", "initialized")
+        .select("paystack_reference");
+      if (won && won.length > 0) {
+        return { ...info, claim: "recorded", status: "claimed", tookOver: true };
+      }
+      return { ...info, status: "claimed" };
+    }
+
+    // Stale claimed row: the claim owner crashed between claim and
+    // grant. Take over with a compare-and-swap on claimed_at so only
+    // one retrying payer/webhook re-grants; the grant functions are
+    // idempotent for the same reference, so recovery cannot double.
+    if (status === "claimed") {
+      const claimedAtRaw = existing.claimed_at ?? existing.created_at;
+      const claimedAtMs = claimedAtRaw ? new Date(claimedAtRaw).getTime() : NaN;
+      if (!Number.isFinite(claimedAtMs) || Date.now() - claimedAtMs > STALE_CLAIM_MS) {
+        const now = new Date().toISOString();
+        let takeover = db
+          .from("payments")
+          .update({ claimed_at: now, updated_at: now })
+          .eq("paystack_reference", input.reference)
+          .eq("status", "claimed");
+        takeover = existing.claimed_at
+          ? takeover.eq("claimed_at", existing.claimed_at)
+          : takeover.is("claimed_at", null);
+        const { data: won, error: takeoverError } = await takeover.select(
+          "paystack_reference",
+        );
+        if (!takeoverError && won && won.length > 0) {
+          return { ...info, claim: "recorded", tookOver: true };
+        }
+      }
+    }
+    return info;
   }
 
   console.error(
@@ -898,31 +1087,19 @@ async function claimPaymentReference(input: {
             ? "PAYMENTS_LEDGER_REQUIRED=true: grant will be refused."
             : "Continuing under legacy replay checks only."),
   );
-  return "unavailable";
+  return { claim: "unavailable", metadata: {} };
 }
 
 /** Map a claim outcome to a GrantResult rejection, or null to proceed. */
-function paymentClaimRejection(claim: PaymentClaim): GrantResult | null {
-  if (claim === "duplicate-same") {
-    return {
-      ok: false,
-      status: 409,
-      body: {
-        valid: false,
-        isPro: false,
-        code: "PAYMENT_PROCESSING",
-        error: "This payment is already being activated. Wait a few seconds and verify again — do not pay again.",
-      },
-    };
-  }
-  if (claim === "duplicate-different") {
+function paymentClaimRejection(info: PaymentClaimInfo): GrantResult | null {
+  if (info.claim === "duplicate-different") {
     return {
       ok: false,
       status: 409,
       body: { valid: false, isPro: false, error: "This payment reference has already been used." },
     };
   }
-  if (claim === "unavailable" && paymentsLedgerRequired()) {
+  if (info.claim === "unavailable" && paymentsLedgerRequired()) {
     return {
       ok: false,
       status: 503,
@@ -933,7 +1110,268 @@ function paymentClaimRejection(claim: PaymentClaim): GrantResult | null {
       },
     };
   }
+  if (info.claim === "duplicate-same") {
+    if (
+      info.status === "refunded" ||
+      info.status === "disputed" ||
+      info.status === "failed" ||
+      info.status === "refund_pending"
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          valid: false,
+          isPro: false,
+          code: "PAYMENT_NOT_GRANTABLE",
+          error:
+            "This payment was refunded, disputed or failed, so it cannot activate anything. Contact support — do not pay again until this is resolved.",
+        },
+      };
+    }
+    if (info.status === "claimed" || info.status === "initialized") {
+      // Fresh claim owned by a concurrent verify/webhook. Retryable:
+      // the payer re-verifying after the stale window takes over.
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          valid: false,
+          isPro: false,
+          code: "PAYMENT_PROCESSING",
+          error: "This payment is already being activated. Wait a few seconds and verify again — do not pay again.",
+        },
+      };
+    }
+    // successful / partially_refunded with no grant found by the
+    // caller = crash after payment, before/without the grant landing.
+    // Proceed: re-granting the same reference is idempotent.
+  }
   return null;
+}
+
+/**
+ * Record an initialized checkout in the ledger (reservation + amount
+ * binding). The amount recorded here — not today's fee/catalog — is
+ * what the later grant binds to. Earlier initialized checkouts are
+ * NOT superseded: an old checkout link may still be paid, and its
+ * grant must still work. Abandoned reservations simply age out of
+ * the member-limit window.
+ */
+async function recordInitializedPayment(input: {
+  reference: string;
+  kind: PaymentKind;
+  amountPesewas: number;
+  email: string;
+  orgId?: string;
+  metadata?: Record<string, unknown>;
+}): Promise<"recorded" | "unavailable"> {
+  const { error } = await db.from("payments").insert({
+    paystack_reference: input.reference,
+    kind: input.kind,
+    amount_pesewas: input.amountPesewas,
+    currency: "GHS",
+    email: input.email,
+    org_id: input.orgId ?? null,
+    status: "initialized",
+    metadata: { ...(input.metadata ?? {}), initialized_at: new Date().toISOString() },
+  });
+  if (!error) return "recorded";
+  console.error(
+    `[PAYMENTS] Initialized-payment ledger insert failed (code=${error.code ?? "unknown"}); ` +
+      (paymentsLedgerRequired()
+        ? "PAYMENTS_LEDGER_REQUIRED=true: checkout will be refused."
+        : "continuing without a reservation record."),
+  );
+  return "unavailable";
+}
+
+/**
+ * The amount a grant must bind to: the ledger's initialized/claimed
+ * amount when present, else (member payments, whose metadata amount is
+ * server-set at initialize) the metadata amount, else today's price.
+ * A fee/catalog change between checkout and verify therefore never
+ * rejects or re-prices a payment already made.
+ */
+async function boundAmountPesewas(
+  reference: string,
+  metadata: Record<string, unknown>,
+  fallbackPesewas: number,
+  trustMetadataAmount: boolean,
+): Promise<number> {
+  const ledger = await fetchLedgerRow(reference);
+  if (ledger && isPositiveIntPesewas(ledger.amount_pesewas)) {
+    return ledger.amount_pesewas;
+  }
+  const metadataAmount = metadata["amount_pesewas"];
+  if (trustMetadataAmount && isPositiveIntPesewas(metadataAmount)) {
+    return metadataAmount;
+  }
+  return fallbackPesewas;
+}
+
+function txPaystackFeePesewas(tx: PaystackTx | null | undefined): number | null {
+  return tx && isPositiveIntPesewas(tx.fees) ? tx.fees : null;
+}
+
+/**
+ * Deduction from a member payment before the org is credited: the 3%
+ * platform fee, but never less than Paystack's own fee — otherwise the
+ * org's 97% net would exceed what actually settles. Capped at the
+ * amount paid so net can never go negative.
+ */
+function memberCreditFeePesewas(
+  amountPesewas: number,
+  paystackFeePesewas: number | null,
+): number {
+  const platformFee = Math.ceil(amountPesewas * 0.03);
+  return Math.min(amountPesewas, Math.max(platformFee, paystackFeePesewas ?? 0));
+}
+
+/**
+ * Credit the org for a member payment exactly once. The ledger
+ * metadata credited_at flag (claimed via compare-and-swap on
+ * updated_at) is the once-only guard, so verify/webhook/recover
+ * retries after a crash complete a missing credit instead of either
+ * double-crediting or silently losing it. Returns false when the
+ * credit did not land and the caller must surface a retryable 500.
+ */
+async function ensureMemberCredit(input: {
+  orgId: string;
+  reference: string;
+  amountPesewas: number;
+  paystackFeePesewas: number | null;
+  allowLegacyCredit: boolean;
+}): Promise<boolean> {
+  const gross = input.amountPesewas / 100;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const ledger = await fetchLedgerRow(input.reference);
+    if (!ledger) {
+      if (!input.allowLegacyCredit) return true; // legacy: already credited at insert
+      const fee = memberCreditFeePesewas(input.amountPesewas, input.paystackFeePesewas) / 100;
+      const { error } = await db.rpc("credit_org_member_payment", {
+        p_org_id: input.orgId,
+        p_gross: gross,
+        p_fee: fee,
+      });
+      if (error) {
+        console.error(`[ORG] Atomic balance credit failed for org ${input.orgId}; reconciliation required`);
+        return false;
+      }
+      return true;
+    }
+
+    const metadata = ledgerMetadata(ledger);
+    if (metadata["credited_at"]) return true;
+
+    // Atomic once-only credit (migration 20261216010000): locks the
+    // ledger row, checks/sets credited_at and moves the org counters
+    // in one transaction, so a crash cannot double-credit on retry.
+    const resolvedPaystackFeePesewas =
+      input.paystackFeePesewas ??
+      (isPositiveIntPesewas(metadata["paystack_fee_pesewas"])
+        ? (metadata["paystack_fee_pesewas"] as number)
+        : null);
+    const onceFeePesewas = memberCreditFeePesewas(
+      input.amountPesewas,
+      resolvedPaystackFeePesewas,
+    );
+    const { error: onceError } = await db.rpc("credit_org_member_payment_once", {
+      p_reference: input.reference,
+      p_org_id: input.orgId,
+      p_gross: gross,
+      p_fee: onceFeePesewas / 100,
+      p_paystack_fee_pesewas: resolvedPaystackFeePesewas,
+    });
+    if (!onceError) return true;
+    const onceMissing =
+      onceError.code === "PGRST202" ||
+      onceError.code === "42883" ||
+      /could not find the function|function .* does not exist/i.test(onceError.message ?? "");
+    if (!onceMissing) {
+      console.error(`[ORG] Atomic balance credit failed for org ${input.orgId}; retryable`);
+      return false;
+    }
+    // Pre-migration fallback: CAS-claimed credit below.
+
+    const claimedAtRaw = metadata["credit_claimed_at"];
+    const claimedAtMs =
+      typeof claimedAtRaw === "string" ? new Date(claimedAtRaw).getTime() : NaN;
+    const claimFresh =
+      Number.isFinite(claimedAtMs) && Date.now() - claimedAtMs <= STALE_CLAIM_MS;
+    if (claimFresh && attempt < 3) {
+      // A concurrent grant is crediting; wait, then re-check the flag.
+      await new Promise((r) => setTimeout(r, 700));
+      continue;
+    }
+
+    const paystackFeePesewas =
+      input.paystackFeePesewas ??
+      (isPositiveIntPesewas(metadata["paystack_fee_pesewas"])
+        ? (metadata["paystack_fee_pesewas"] as number)
+        : null);
+    const feePesewas = memberCreditFeePesewas(input.amountPesewas, paystackFeePesewas);
+
+    // Claim the credit. CAS on updated_at when the column exists.
+    const claimMetadata = {
+      ...metadata,
+      credit_claimed_at: new Date().toISOString(),
+      paystack_fee_pesewas: paystackFeePesewas,
+      credited_gross_pesewas: input.amountPesewas,
+      credited_fee_pesewas: feePesewas,
+    };
+    let claimUpdate = db
+      .from("payments")
+      .update({ metadata: claimMetadata, updated_at: new Date().toISOString() })
+      .eq("paystack_reference", input.reference);
+    if (ledger.updated_at) claimUpdate = claimUpdate.eq("updated_at", ledger.updated_at);
+    const { data: won, error: claimError } = await claimUpdate.select("paystack_reference");
+    if (claimError && isMissingTableError(claimError)) {
+      // Pre-migration updated_at: fall back to a plain metadata write.
+      await db
+        .from("payments")
+        .update({ metadata: claimMetadata })
+        .eq("paystack_reference", input.reference);
+    } else if (!won || won.length === 0) {
+      continue; // lost the CAS; loop re-reads credited_at
+    }
+
+    const { error: rpcError } = await db.rpc("credit_org_member_payment", {
+      p_org_id: input.orgId,
+      p_gross: gross,
+      p_fee: feePesewas / 100,
+    });
+    if (rpcError) {
+      console.error(
+        `[ORG] Atomic balance credit failed for org ${input.orgId}; retryable, reconciliation required if it keeps failing`,
+      );
+      // Release the credit claim so a retry can complete it.
+      const { credit_claimed_at: _released, ...releasedMetadata } = claimMetadata;
+      await updatePaymentRow(input.reference, { metadata: releasedMetadata });
+      return false;
+    }
+
+    const doneMetadata = { ...claimMetadata, credited_at: new Date().toISOString() };
+    const statusPatch =
+      ledger.status === "claimed" || ledger.status === "initialized"
+        ? { status: "successful" }
+        : {};
+    const doneError = await updatePaymentRow(input.reference, {
+      ...statusPatch,
+      metadata: doneMetadata,
+    });
+    if (doneError) {
+      // Money credited but the flag write failed: a retry would see no
+      // credited_at. The fresh credit_claimed_at makes retries wait
+      // out the stale window first; flag for reconciliation loudly.
+      console.error(
+        `[ORG] Credit landed for org ${input.orgId} but ledger flag update failed; reconciliation required`,
+      );
+    }
+    return true;
+  }
+  // Concurrent credit never resolved: retryable, not silent success.
+  return false;
 }
 
 // ─── Payment grants (shared by verify endpoints and the webhook) ─────────────
@@ -941,6 +1379,34 @@ function paymentClaimRejection(claim: PaymentClaim): GrantResult | null {
 type GrantResult =
   | { ok: true; status: number; body: Record<string, unknown> }
   | { ok: false; status: number; body: Record<string, unknown> };
+
+/** claimed/initialized -> successful only; never overwrites a refund. */
+async function markPaymentSuccessful(reference: string): Promise<void> {
+  const { error } = await db
+    .from("payments")
+    .update({ status: "successful", updated_at: new Date().toISOString() })
+    .eq("paystack_reference", reference)
+    .in("status", ["claimed", "initialized"]);
+  if (error && isMissingTableError(error)) {
+    await db
+      .from("payments")
+      .update({ status: "successful" })
+      .eq("paystack_reference", reference)
+      .in("status", ["claimed", "initialized"]);
+  } else if (error) {
+    console.error(`[PAYMENTS] Failed to mark payment successful (code=${error.code ?? "unknown"})`);
+  }
+}
+
+async function fetchProByEmail(email: string): Promise<any | null> {
+  const escaped = email.replace(/[%_\\]/g, "\\$&");
+  const { data } = await db
+    .from("pro_subscriptions")
+    .select("*")
+    .ilike("email", escaped)
+    .maybeSingle();
+  return data ?? null;
+}
 
 function proSubscriptionDTO(row: any) {
   return {
@@ -999,7 +1465,10 @@ async function grantProSubscription(
       body: {
         valid: false,
         isPro: false,
-        error: "This payment reference was already used and the subscription has expired.",
+        error:
+          byReference.status === "refunded" || byReference.status === "disputed"
+            ? "This payment was refunded or disputed, so Pro is not active. Contact support — do not pay again until this is resolved."
+            : "This payment reference was already used and the subscription has expired.",
       },
     };
   }
@@ -1024,11 +1493,9 @@ async function grantProSubscription(
   if (claimRejection) return claimRejection;
 
   // Renewal with a fresh reference extends from the current expiry.
-  const { data: existing } = await db
-    .from("pro_subscriptions")
-    .select("*")
-    .eq("email", email)
-    .maybeSingle();
+  // Case-insensitive email lookup: legacy rows may not be normalized,
+  // and the unique index is on lower(email).
+  const existing = await fetchProByEmail(email);
   const durationMs = PRO_DURATION_DAYS[billingCycle] * 24 * 60 * 60 * 1000;
   const baseTime =
     existing && isProRecordActive(existing)
@@ -1044,15 +1511,40 @@ async function grantProSubscription(
     activated_at: new Date().toISOString(),
     expires_at: new Date(baseTime + durationMs).toISOString(),
   };
-  const { error } = await db.from("pro_subscriptions").upsert(record);
-  if (error) {
+  // Explicit update-or-insert, never a bare upsert: the unique index
+  // is on lower(email) (an expression), so upsert's default conflict
+  // target misses it and every renewal wedged on a unique violation.
+  let writeError: { code?: string } | null = null;
+  if (existing) {
+    const { error } = await db
+      .from("pro_subscriptions")
+      .update(record)
+      .eq("email", existing.email);
+    writeError = error;
+  } else {
+    const { error } = await db.from("pro_subscriptions").insert(record);
+    writeError = error;
+    if (error?.code === "23505") {
+      // Concurrent first grant for this email won the insert; renew
+      // that row instead of failing the payer.
+      const raced = await fetchProByEmail(email);
+      if (raced && normalizeEmail(raced.email) === email) {
+        const { error: updateError } = await db
+          .from("pro_subscriptions")
+          .update(record)
+          .eq("email", raced.email);
+        writeError = updateError;
+      }
+    }
+  }
+  if (writeError) {
     return {
       ok: false,
       status: 500,
       body: { valid: false, isPro: false, error: "Payment verified but activation failed. Please contact support with your reference." },
     };
   }
-  await db.from("payments").update({ status: "successful" }).eq("paystack_reference", reference);
+  await markPaymentSuccessful(reference);
   return {
     ok: true,
     status: 200,
@@ -1086,6 +1578,21 @@ async function grantOrgTier(
     );
     if (ledgerEntry) {
       if (row.id === org.id && ledgerEntry.accountName === `${tier}/${billingCycle}`) {
+        const ledger = await fetchLedgerRow(reference);
+        if (
+          ledger &&
+          ["refunded", "disputed", "refund_pending", "failed"].includes(String(ledger.status))
+        ) {
+          return {
+            ok: false,
+            status: 409,
+            body: {
+              valid: false,
+              code: "PAYMENT_NOT_GRANTABLE",
+              error: "This payment was refunded or disputed, so it cannot activate a plan. Contact support — do not pay again until this is resolved.",
+            },
+          };
+        }
         const fresh = (await fetchOrgById(org.id)) ?? org;
         return {
           ok: true,
@@ -1123,6 +1630,10 @@ async function grantOrgTier(
 
   const currentTier = effectiveTier(org);
   if (TIER_RANK[tier] < TIER_RANK[currentTier]) {
+    await updatePaymentRow(reference, {
+      status: "failed",
+      metadata: { tier, billing_cycle: billingCycle, downgrade_rejected: true },
+    });
     return {
       ok: false,
       status: 409,
@@ -1159,14 +1670,20 @@ async function grantOrgTier(
   };
   let { error } = await db
     .from("organizations")
-    .update({ ...tierUpdate, tier_expires_at: tierExpiresAt })
+    .update({
+      ...tierUpdate,
+      tier_expires_at: tierExpiresAt,
+      // Which payment granted the CURRENT tier: a refund of an older
+      // plan payment must not downgrade a newer active tier.
+      current_plan_reference: reference,
+    })
     .eq("id", org.id);
   if (error && isMissingTableError(error)) {
-    // Pre-migration: tier_expires_at column absent. Grant the tier (the
-    // payment is real) but log loudly — expiry cannot be enforced
-    // until the migration lands.
+    // Pre-migration: tier_expires_at / current_plan_reference absent.
+    // Grant the tier (the payment is real) but log loudly — expiry
+    // cannot be enforced until the migration lands.
     console.error(
-      "[ORG] tier_expires_at column missing — apply phase2 migration; org tier granted without expiry.",
+      "[ORG] tier_expires_at/current_plan_reference column missing — apply migrations; org tier granted without expiry.",
     );
     ({ error } = await db.from("organizations").update(tierUpdate).eq("id", org.id));
   }
@@ -1178,7 +1695,7 @@ async function grantOrgTier(
     };
   }
 
-  await db.from("payments").update({ status: "successful" }).eq("paystack_reference", reference);
+  await markPaymentSuccessful(reference);
   const fresh = (await fetchOrgById(org.id)) ?? {
     ...org,
     tier,
@@ -1189,11 +1706,13 @@ async function grantOrgTier(
 }
 
 /**
- * Issue a paid membership for an already-validated transaction.
- * Idempotent for webhook+verify races on the same reference/org/email;
- * rejects cross-org/cross-product reference reuse and enforces the
- * member limit. Balance updates are targeted field updates on a fresh
- * row (still not atomic under concurrency — needs a DB function/ledger).
+ * Issue (or renew) a paid membership for an already-validated
+ * transaction. Idempotent for webhook+verify races on the same
+ * reference/org/email; rejects cross-org/cross-product reference
+ * reuse; enforces the member limit; expired members renew in place
+ * (same row/card, fresh token), revoked members stay blocked.
+ * Org credit goes through ensureMemberCredit (exactly once, fee-aware)
+ * and a credit failure is a retryable 500, never silent success.
  */
 async function processSuccessfulMemberPayment(
   org: Organization,
@@ -1203,6 +1722,7 @@ async function processSuccessfulMemberPayment(
   customFieldsData: Record<string, string>,
   photoUri: string | null,
   amountPesewas: number,
+  paystackFeePesewas: number | null = null,
 ): Promise<
   | { ok: true; member: OrgMember; issuedCard: any; alreadyIssued: boolean }
   | { ok: false; status: number; error: string }
@@ -1220,6 +1740,40 @@ async function processSuccessfulMemberPayment(
     ) {
       return { ok: false, status: 409, error: "This payment reference has already been used." };
     }
+    if (existing.status === "revoked") {
+      return {
+        ok: false,
+        status: 409,
+        error: "This pass was revoked (for example after a refund), so it cannot be re-issued from this payment. Contact the organization — do not pay again until this is resolved.",
+      };
+    }
+    if (existing.status === "expired") {
+      return {
+        ok: false,
+        status: 410,
+        error: "This pass has expired. Renew with a new payment to reactivate it.",
+      };
+    }
+    // Already issued: complete a missing org credit (crash/retry)
+    // before returning the pass; failure stays retryable.
+    const ledger = await fetchLedgerRow(reference);
+    const credited = await ensureMemberCredit({
+      orgId: org.id,
+      reference,
+      amountPesewas:
+        ledger && isPositiveIntPesewas(ledger.amount_pesewas)
+          ? ledger.amount_pesewas
+          : amountPesewas,
+      paystackFeePesewas,
+      allowLegacyCredit: false,
+    });
+    if (!credited) {
+      return {
+        ok: false,
+        status: 500,
+        error: "Your pass is issued but the organization balance credit is still pending. Verify again shortly — do not pay again.",
+      };
+    }
     return {
       ok: true,
       member: existing,
@@ -1232,19 +1786,29 @@ async function processSuccessfulMemberPayment(
     return { ok: false, status: 409, error: "This payment reference has already been used." };
   }
 
-  // One active/revoked pass per email per org: a second payment must not
-  // mint a second token (refund path is support/webhook, not re-grant).
+  await autoExpireMembers(org.id);
+
+  // One active pass per email per org (unique by email only — the same
+  // name with a different email is a different person). Revoked stays
+  // blocked; expired renews in place below.
   const { data: identityRows, error: identityError } = await db
     .from("org_members")
-    .select("id, status, member_email")
+    .select("*")
     .eq("org_id", org.id)
-    .in("status", ["active", "revoked"]);
+    .in("status", ["active", "revoked", "expired"]);
   if (identityError) {
     return { ok: false, status: 503, error: "Membership check unavailable. Please verify again shortly — do not pay again." };
   }
-  if ((identityRows ?? []).some((r: any) => normalizeEmail(r.member_email) === memberEmail)) {
-    return { ok: false, status: 409, error: "This email already has a pass for this organization, so no second pass was issued. Contact the organization about this payment." };
+  const sameEmail = (identityRows ?? [])
+    .map(mapMemberFromDB)
+    .filter((m) => normalizeEmail(m.memberEmail) === memberEmail);
+  if (sameEmail.some((m) => m.status === "active")) {
+    return { ok: false, status: 409, error: "This email already has an active pass for this organization, so no second pass was issued. Contact the organization about this payment." };
   }
+  if (sameEmail.some((m) => m.status === "revoked")) {
+    return { ok: false, status: 409, error: "This email's pass for this organization was revoked, so a new pass was not issued. Contact the organization about this payment." };
+  }
+  const renewalRow = sameEmail.find((m) => m.status === "expired") ?? null;
 
   let activeCount: number;
   try {
@@ -1260,20 +1824,25 @@ async function processSuccessfulMemberPayment(
     };
   }
 
-  const claim = await claimPaymentReference({
+  let claimInfo = await claimPaymentReference({
     reference,
     kind: "member",
     amountPesewas,
     email: memberEmail,
     orgId: org.id,
-    metadata: { fee_interval: org.membershipFeeInterval },
+    metadata: {
+      fee_interval: org.membershipFeeInterval,
+      member_name: memberName,
+      custom_fields_data: customFieldsData,
+      photo_uri: photoUri,
+      ...(paystackFeePesewas ? { paystack_fee_pesewas: paystackFeePesewas } : {}),
+      ...(renewalRow ? { renewal_of_member_id: renewalRow.id } : {}),
+    },
   });
-  if (claim === "duplicate-different") {
-    return { ok: false, status: 409, error: "This payment reference has already been used." };
-  }
-  if (claim === "duplicate-same") {
-    // Webhook/verify race: the claim owner grants. Re-read briefly; if the
-    // pass appears return it, otherwise ask the client to retry verify.
+  if (claimInfo.claim === "duplicate-same" && claimInfo.status === "claimed") {
+    // Webhook/verify race: the claim owner grants. Re-read briefly; if
+    // the pass appears return it, otherwise re-claim (a stale claim is
+    // taken over inside claimPaymentReference) before asking to retry.
     for (let attempt = 0; attempt < 3; attempt++) {
       await new Promise((r) => setTimeout(r, 700));
       const { data: row } = await db
@@ -1283,70 +1852,120 @@ async function processSuccessfulMemberPayment(
         .maybeSingle();
       if (row) {
         const existing = mapMemberFromDB(row);
-        if (existing.orgId === org.id && normalizeEmail(existing.memberEmail) === memberEmail) {
+        if (existing.orgId === org.id && normalizeEmail(existing.memberEmail) === memberEmail && existing.status === "active") {
           return { ok: true, member: existing, issuedCard: { id: existing.cardId, ...issueCard(org, existing) }, alreadyIssued: true };
         }
         return { ok: false, status: 409, error: "This payment reference has already been used." };
       }
     }
-    return { ok: false, status: 409, error: "This payment is already being activated. Wait a few seconds and verify again — do not pay again." };
+    claimInfo = await claimPaymentReference({
+      reference,
+      kind: "member",
+      amountPesewas,
+      email: memberEmail,
+      orgId: org.id,
+      metadata: { fee_interval: org.membershipFeeInterval },
+    });
   }
-  if (claim === "unavailable" && paymentsLedgerRequired()) {
+  const claimRejection = paymentClaimRejection(claimInfo);
+  if (claimRejection) {
     return {
       ok: false,
-      status: 503,
-      error: "Payment ledger is unavailable; pass issuance paused. Please contact support with your reference.",
+      status: claimRejection.status,
+      error: String(claimRejection.body["error"] ?? "This payment could not be activated."),
     };
   }
+  // Bind to the amount recorded at initialize/claim, not today's fee.
+  const boundAmount = claimInfo.amountPesewas ?? amountPesewas;
+  // Photo/form fallback from ledger metadata (data-URI photos are too
+  // large for Paystack metadata, so webhook grants read them here).
+  if (!photoUri && typeof claimInfo.metadata["photo_uri"] === "string") {
+    photoUri = sanitizePhotoUri(claimInfo.metadata["photo_uri"]);
+  }
+  if (
+    Object.keys(customFieldsData).length === 0 &&
+    isRecord(claimInfo.metadata["custom_fields_data"])
+  ) {
+    customFieldsData = sanitizeCustomFieldsData(claimInfo.metadata["custom_fields_data"]);
+  }
 
-  const member: OrgMember = {
-    id: randomId("mem"),
-    orgId: org.id,
-    memberName,
-    memberEmail,
-    customFieldsData,
-    photoUri,
-    cardId: randomId("card_org"),
-    status: "active",
-    verificationToken: generateVerificationToken(),
-    joinedAt: new Date().toISOString(),
-    expiresAt: calcExpiresAt(org.membershipFeeInterval),
-    paystackReference: reference,
-    paymentStatus: "paid",
-  };
-
-  const { error: insertError } = await db.from("org_members").insert(mapMemberToDB(member));
-  if (insertError) {
-    if (insertError.code === "23505") {
-      const { data: row } = await db.from("org_members").select("*").eq("paystack_reference", reference).maybeSingle();
-      if (row) {
-        const existing = mapMemberFromDB(row);
-        if (existing.orgId === org.id && normalizeEmail(existing.memberEmail) === memberEmail) {
-          return { ok: true, member: existing, issuedCard: { id: existing.cardId, ...issueCard(org, existing) }, alreadyIssued: true };
-        }
+  const member: OrgMember = renewalRow
+    ? {
+        ...renewalRow,
+        memberName,
+        customFieldsData:
+          Object.keys(customFieldsData).length > 0
+            ? customFieldsData
+            : renewalRow.customFieldsData,
+        photoUri: photoUri ?? renewalRow.photoUri ?? null,
+        status: "active",
+        // Fresh token on renewal: the expired pass's token dies here.
+        verificationToken: generateVerificationToken(),
+        joinedAt: new Date().toISOString(),
+        expiresAt: calcExpiresAt(org.membershipFeeInterval),
+        paystackReference: reference,
+        paymentStatus: "paid",
       }
-      return { ok: false, status: 409, error: "This email already has a pass for this organization, so no second pass was issued." };
+    : {
+        id: randomId("mem"),
+        orgId: org.id,
+        memberName,
+        memberEmail,
+        customFieldsData,
+        photoUri,
+        cardId: randomId("card_org"),
+        status: "active",
+        verificationToken: generateVerificationToken(),
+        joinedAt: new Date().toISOString(),
+        expiresAt: calcExpiresAt(org.membershipFeeInterval),
+        paystackReference: reference,
+        paymentStatus: "paid",
+      };
+
+  if (renewalRow) {
+    const { data: renewed, error: renewError } = await db
+      .from("org_members")
+      .update(mapMemberToDB(member))
+      .eq("id", renewalRow.id)
+      .eq("status", "expired")
+      .select("id");
+    if (renewError || !renewed || renewed.length === 0) {
+      return { ok: false, status: 409, error: "This membership changed while renewing. Verify again shortly — do not pay again." };
     }
-    return { ok: false, status: 500, error: "Payment verified but pass issuance failed. Please contact support with your reference." };
+  } else {
+    const { error: insertError } = await db.from("org_members").insert(mapMemberToDB(member));
+    if (insertError) {
+      if (insertError.code === "23505") {
+        const { data: row } = await db.from("org_members").select("*").eq("paystack_reference", reference).maybeSingle();
+        if (row) {
+          const existing = mapMemberFromDB(row);
+          if (existing.orgId === org.id && normalizeEmail(existing.memberEmail) === memberEmail && existing.status === "active") {
+            return { ok: true, member: existing, issuedCard: { id: existing.cardId, ...issueCard(org, existing) }, alreadyIssued: true };
+          }
+        }
+        return { ok: false, status: 409, error: "This email already has a pass for this organization, so no second pass was issued." };
+      }
+      return { ok: false, status: 500, error: "Payment verified but pass issuance failed. Verify again shortly — do not pay again." };
+    }
   }
 
-  await db
-    .from("payments")
-    .update({ member_id: member.id, status: "successful" })
-    .eq("paystack_reference", reference);
+  await updatePaymentRow(reference, { member_id: member.id });
 
-  const gross = amountPesewas / 100;
-  const platformFee = Math.round(gross * 0.03 * 100) / 100;
-  // Atomic increment RPC (migration 20261216). No read-modify-write.
-  const { error: orgUpdateError } = await db.rpc("credit_org_member_payment", {
-    p_org_id: org.id,
-    p_gross: gross,
-    p_fee: platformFee,
+  const credited = await ensureMemberCredit({
+    orgId: org.id,
+    reference,
+    amountPesewas: boundAmount,
+    paystackFeePesewas,
+    allowLegacyCredit: true,
   });
-  if (orgUpdateError) {
-    console.error(`[ORG] Atomic balance credit failed after member payment for org ${org.id}; reconciliation required`);
-    await db.from("payments").update({ status: "successful", metadata: { reconciliation_required: true } }).eq("paystack_reference", reference);
+  if (!credited) {
+    return {
+      ok: false,
+      status: 500,
+      error: "Your pass is issued but the organization balance credit is still pending. Verify again shortly — do not pay again.",
+    };
   }
+  await recountActiveMembers(org.id).catch(() => {});
 
   return {
     ok: true,
@@ -1354,6 +1973,408 @@ async function processSuccessfulMemberPayment(
     issuedCard: { id: member.cardId, ...issueCard(org, member) },
     alreadyIssued: false,
   };
+}
+
+
+// ─── Refund / dispute webhook handling ────────────────────────────────────────
+//
+// Idempotent by ledger state, not by hoping Paystack delivers once:
+// - refund.pending/processing and dispute.created only MARK/FREEZE
+//   (ledger status + scanner freeze in /verify); they never revoke or
+//   claw back. refund.failed restores the pre-pending status.
+// - refund.processed with amount < original is a PARTIAL refund: the
+//   refunded slice is clawed back, the pass/plan stays active.
+// - Full refund (cumulative >= amount actually paid) revokes the
+//   member / Pro / org tier — but an org tier is only downgraded when
+//   the refunded reference is the org's CURRENT plan payment, and Pro
+//   only when the refunded reference is still the subscription's
+//   reference (a newer renewal is untouched).
+// - Clawback uses the amount actually credited (ledger metadata), not
+//   today's membership fee, and goes through the once-only RPC keyed
+//   by refund id so duplicate deliveries cannot claw back twice.
+// - Any DB/RPC error throws: the webhook returns 500 and Paystack
+//   retries, instead of swallowing the failure with a 200.
+
+function isMissingFunctionError(error: { code?: string; message?: string } | null): boolean {
+  return Boolean(
+    error &&
+      (error.code === "PGRST202" ||
+        error.code === "42883" ||
+        /could not find the function|function .* does not exist/i.test(error.message ?? "")),
+  );
+}
+
+async function setPaymentStatusWithFallback(
+  reference: string,
+  status: string,
+  metadata: Record<string, unknown>,
+): Promise<void> {
+  const error = await updatePaymentRow(reference, { status, metadata });
+  if (!error) return;
+  if (error.code === "23514") {
+    // Pre-migration status check does not know partially_refunded /
+    // refund_pending yet: keep the flags in metadata, status stays
+    // successful, and the migration makes the status canonical.
+    const fallbackError = await updatePaymentRow(reference, {
+      status: "successful",
+      metadata: { ...metadata, pending_status: status },
+    });
+    if (!fallbackError) return;
+    throw new Error(`payments status update failed (${fallbackError.code ?? "unknown"})`);
+  }
+  throw new Error(`payments status update failed (${error.code ?? "unknown"})`);
+}
+
+async function handleRefundDisputeEvent(
+  eventName: string,
+  eventData: Record<string, unknown>,
+): Promise<void> {
+  const transaction = isRecord(eventData["transaction"])
+    ? (eventData["transaction"] as Record<string, unknown>)
+    : {};
+  const txRef = cappedString(
+    transaction["reference"] ?? eventData["transaction_reference"] ?? eventData["reference"],
+    200,
+  );
+  if (!txRef) return; // Nothing identifiable to act on; ack.
+
+  const isDispute =
+    eventName.startsWith("charge.dispute") || eventName.startsWith("dispute.");
+  const isDisputeResolved =
+    eventName === "charge.dispute.resolve" ||
+    eventName === "dispute.resolved" ||
+    eventName === "charge.dispute.resolved";
+  const isRefundPending =
+    eventName === "refund.pending" || eventName === "refund.processing";
+  const isRefundProcessed =
+    eventName === "refund.processed" ||
+    eventName === "charge.refunded" ||
+    eventName === "refund.success";
+
+  let ledger = await fetchLedgerRow(txRef, true);
+
+  if (eventName === "refund.failed") {
+    if (ledger && ledger.status === "refund_pending") {
+      const metadata = ledgerMetadata(ledger);
+      const refundedSoFar = finiteNumber(metadata["refunded_pesewas"]);
+      const prior =
+        typeof metadata["pre_refund_status"] === "string" &&
+        ["successful", "partially_refunded", "claimed", "initialized"].includes(
+          metadata["pre_refund_status"] as string,
+        )
+          ? (metadata["pre_refund_status"] as string)
+          : refundedSoFar > 0
+            ? "partially_refunded"
+            : "successful";
+      await setPaymentStatusWithFallback(txRef, prior, {
+        ...metadata,
+        refund_failed_at: new Date().toISOString(),
+      });
+    }
+    return;
+  }
+
+  if (!ledger) {
+    // Legacy payment with no ledger row: infer the grant and create
+    // the ledger row now so this refund is idempotent from here on.
+    // If the payments table itself is missing, the insert fails and
+    // we throw (500 -> Paystack retries after the migration lands).
+    const { data: memberRow, error: memberError } = await db
+      .from("org_members")
+      .select("*")
+      .eq("paystack_reference", txRef)
+      .maybeSingle();
+    if (memberError) throw new Error("member lookup failed");
+    const { data: proRow, error: proError } = await db
+      .from("pro_subscriptions")
+      .select("*")
+      .eq("reference", txRef)
+      .maybeSingle();
+    if (proError) throw new Error("pro lookup failed");
+    let orgPlanOrgId: string | null = null;
+    let orgPlanEmail = "";
+    if (!memberRow && !proRow) {
+      const { data: orgRows, error: orgError } = await db
+        .from("organizations")
+        .select("id, manager_email, payout_history");
+      if (orgError) throw new Error("org lookup failed");
+      for (const row of orgRows ?? []) {
+        const history = Array.isArray(row.payout_history) ? row.payout_history : [];
+        if (
+          history.some(
+            (e: any) => e?.bankName === ORG_PLAN_LEDGER_BANK_NAME && e?.reference === txRef,
+          )
+        ) {
+          orgPlanOrgId = row.id;
+          orgPlanEmail = normalizeEmail(row.manager_email);
+          break;
+        }
+      }
+    }
+    if (!memberRow && !proRow && !orgPlanOrgId) {
+      // Unknown reference: nothing was granted for it here. Ack.
+      console.warn("[WEBHOOK] Refund/dispute for unknown reference; nothing to revoke.");
+      return;
+    }
+    let originalPesewas = isPositiveIntPesewas(transaction["amount"])
+      ? (transaction["amount"] as number)
+      : isPositiveIntPesewas(eventData["amount"])
+        ? (eventData["amount"] as number)
+        : 0;
+    if (!originalPesewas && paystackConfigured()) {
+      const tx = await verifyPaystackTx(txRef);
+      if (tx && isPositiveIntPesewas(tx.amount)) originalPesewas = tx.amount;
+    }
+    if (!originalPesewas) throw new Error("refund amount unknown; retry");
+    const kind: PaymentKind = memberRow ? "member" : proRow ? "pro" : "org";
+    const { error: insertError } = await db.from("payments").insert({
+      paystack_reference: txRef,
+      kind,
+      amount_pesewas: originalPesewas,
+      currency: "GHS",
+      email: memberRow
+        ? normalizeEmail(memberRow.member_email)
+        : proRow
+          ? normalizeEmail(proRow.email)
+          : orgPlanEmail,
+      org_id: memberRow ? memberRow.org_id : orgPlanOrgId,
+      member_id: memberRow ? memberRow.id : null,
+      status: "successful",
+      metadata: {
+        legacy_ledger_created_by_refund: true,
+        // Legacy credit was 97% of the amount actually paid.
+        credited_at: memberRow ? new Date().toISOString() : undefined,
+        credited_gross_pesewas: originalPesewas,
+        credited_fee_pesewas: Math.ceil(originalPesewas * 0.03),
+        credited_fee_estimated: true,
+      },
+    });
+    if (insertError && insertError.code !== "23505") {
+      throw new Error(`payments ledger insert failed (${insertError.code ?? "unknown"})`);
+    }
+    ledger = await fetchLedgerRow(txRef, true);
+    if (!ledger) throw new Error("payments ledger row unavailable; retry");
+  }
+
+  const metadata = ledgerMetadata(ledger);
+  const originalPesewas = isPositiveIntPesewas(ledger.amount_pesewas)
+    ? ledger.amount_pesewas
+    : isPositiveIntPesewas(transaction["amount"])
+      ? (transaction["amount"] as number)
+      : 0;
+  if (!originalPesewas) throw new Error("refund original amount unknown; retry");
+  const refundedSoFar = Math.min(
+    originalPesewas,
+    Math.max(0, finiteNumber(metadata["refunded_pesewas"])),
+  );
+  const processedKeys: string[] = Array.isArray(metadata["processed_refund_keys"])
+    ? (metadata["processed_refund_keys"] as unknown[]).map(String)
+    : [];
+
+  if (isRefundPending) {
+    if (["successful", "partially_refunded", "claimed", "initialized"].includes(String(ledger.status))) {
+      await setPaymentStatusWithFallback(txRef, "refund_pending", {
+        ...metadata,
+        refund_pending_at: new Date().toISOString(),
+        pre_refund_status: ledger.status,
+      });
+    }
+    return; // Mark only: no revoke, no clawback.
+  }
+
+  if (isDispute && !isDisputeResolved) {
+    if (ledger.status !== "refunded" && ledger.status !== "disputed") {
+      await setPaymentStatusWithFallback(txRef, "disputed", {
+        ...metadata,
+        dispute_open: true,
+        dispute_opened_at: new Date().toISOString(),
+        pre_dispute_status: ledger.status,
+      });
+    }
+    return; // Freeze/mark only: scanner checks ledger status.
+  }
+
+  let refundPesewas: number;
+  let refundKey: string;
+  if (isDisputeResolved) {
+    const outcome = `${String(eventData["status"] ?? "")} ${String(eventData["resolution"] ?? "")}`.toLowerCase();
+    const lost = /lost|accepted|reversed|refund/.test(outcome);
+    if (!lost) {
+      if (ledger.status === "disputed") {
+        const prior =
+          typeof metadata["pre_dispute_status"] === "string" &&
+          ["successful", "partially_refunded", "claimed", "initialized"].includes(
+            metadata["pre_dispute_status"] as string,
+          )
+            ? (metadata["pre_dispute_status"] as string)
+            : refundedSoFar > 0
+              ? "partially_refunded"
+              : "successful";
+        await setPaymentStatusWithFallback(txRef, prior, {
+          ...metadata,
+          dispute_open: false,
+          dispute_resolved_at: new Date().toISOString(),
+        });
+      }
+      return;
+    }
+    // Dispute lost: full reversal of whatever was not already refunded.
+    refundPesewas = originalPesewas - refundedSoFar;
+    refundKey = `dispute-lost:${String(eventData["id"] ?? txRef)}`;
+  } else if (isRefundProcessed) {
+    refundPesewas = isPositiveIntPesewas(eventData["amount"])
+      ? (eventData["amount"] as number)
+      : isPositiveIntPesewas(transaction["amount"])
+        ? (transaction["amount"] as number)
+        : originalPesewas - refundedSoFar;
+    refundKey = String(
+      eventData["id"] ??
+        eventData["refund_reference"] ??
+        `${eventName}:${refundPesewas}:${String(eventData["created_at"] ?? "")}`,
+    );
+  } else {
+    return; // Unknown refund/dispute sub-event: ack, change nothing.
+  }
+
+  if (ledger.status === "refunded" || processedKeys.includes(refundKey)) {
+    return; // Duplicate delivery: already fully handled.
+  }
+  const newRefunded = Math.min(originalPesewas, refundedSoFar + refundPesewas);
+  const incremental = newRefunded - refundedSoFar;
+  const full = newRefunded >= originalPesewas;
+  if (incremental <= 0) {
+    await setPaymentStatusWithFallback(
+      txRef,
+      full ? "refunded" : "partially_refunded",
+      { ...metadata, processed_refund_keys: [...processedKeys, refundKey] },
+    );
+    return;
+  }
+
+  // Never-granted payment (checkout only / claim crashed): marking it
+  // refunded blocks any later grant; there is nothing to claw back.
+  const neverGranted =
+    ledger.status === "initialized" ||
+    ledger.status === "claimed" ||
+    ledger.status === "failed";
+
+  if (!neverGranted && ledger.kind === "member" && ledger.org_id) {
+    const creditedGross = finiteNumber(metadata["credited_gross_pesewas"]) || originalPesewas;
+    const creditedFee =
+      finiteNumber(metadata["credited_fee_pesewas"]) ||
+      memberCreditFeePesewas(
+        originalPesewas,
+        isPositiveIntPesewas(metadata["paystack_fee_pesewas"])
+          ? (metadata["paystack_fee_pesewas"] as number)
+          : null,
+      );
+    const clawedFeeSoFar = finiteNumber(metadata["clawed_fee_pesewas"]);
+    const clawFeePesewas = full
+      ? Math.max(0, creditedFee - clawedFeeSoFar)
+      : Math.min(
+          Math.max(0, creditedFee - clawedFeeSoFar),
+          Math.round((creditedFee * incremental) / originalPesewas),
+        );
+    if (full) {
+      // Revoke first (conditional: duplicate delivery finds it revoked).
+      const { error: revokeError } = await db
+        .from("org_members")
+        .update({ status: "revoked" })
+        .eq("paystack_reference", txRef)
+        .eq("org_id", ledger.org_id)
+        .in("status", ["active", "expired"]);
+      if (revokeError) throw new Error("member revoke failed");
+    }
+    if (metadata["credited_at"] || metadata["legacy_ledger_created_by_refund"]) {
+      const gross = Math.min(incremental, creditedGross) / 100;
+      const fee = Math.min(clawFeePesewas, Math.min(incremental, creditedGross)) / 100;
+      const { error: onceError } = await db.rpc("clawback_org_member_payment_once", {
+        p_reference: txRef,
+        p_refund_key: refundKey,
+        p_org_id: ledger.org_id,
+        p_gross: gross,
+        p_fee: fee,
+      });
+      if (onceError && isMissingFunctionError(onceError)) {
+        const { error: clawError } = await db.rpc("clawback_org_member_payment", {
+          p_org_id: ledger.org_id,
+          p_gross: gross,
+          p_fee: fee,
+        });
+        if (clawError) throw new Error("clawback failed");
+      } else if (onceError) {
+        throw new Error("clawback failed");
+      }
+    }
+    await recountActiveMembers(ledger.org_id).catch(() => {
+      throw new Error("member recount failed");
+    });
+    metadata["clawed_fee_pesewas"] = clawedFeeSoFar + clawFeePesewas;
+    metadata["clawed_gross_pesewas"] =
+      finiteNumber(metadata["clawed_gross_pesewas"]) + incremental;
+  }
+
+  if (!neverGranted && full && ledger.kind === "pro") {
+    // Only the subscription still pointing at this reference: a newer
+    // renewal (different reference) is untouched.
+    const { error } = await db
+      .from("pro_subscriptions")
+      .update({ status: "refunded" })
+      .eq("reference", txRef)
+      .eq("status", "active");
+    if (error) throw new Error("pro refund update failed");
+  }
+
+  if (!neverGranted && full && ledger.kind === "org" && ledger.org_id) {
+    const { data: orgRow, error: orgError } = await db
+      .from("organizations")
+      .select("*")
+      .eq("id", ledger.org_id)
+      .maybeSingle();
+    if (orgError) throw new Error("org lookup failed");
+    if (orgRow) {
+      const org = mapOrgFromDB(orgRow);
+      const history = org.payoutHistory ?? [];
+      const latestPlanEntry = history.find(
+        (e) => e.bankName === ORG_PLAN_LEDGER_BANK_NAME,
+      );
+      const isCurrentPlanPayment = org.currentPlanReference
+        ? org.currentPlanReference === txRef
+        : latestPlanEntry?.reference === txRef;
+      if (isCurrentPlanPayment) {
+        let { error } = await db
+          .from("organizations")
+          .update({
+            tier: "starter",
+            member_limit: TIER_MEMBER_LIMITS.starter,
+            tier_expires_at: null,
+            current_plan_reference: null,
+          })
+          .eq("id", org.id);
+        if (error && isMissingTableError(error)) {
+          ({ error } = await db
+            .from("organizations")
+            .update({ tier: "starter", member_limit: TIER_MEMBER_LIMITS.starter })
+            .eq("id", org.id));
+        }
+        if (error) throw new Error("org tier downgrade failed");
+      }
+      // Older plan payment refunded while a newer tier is active:
+      // deliberately no downgrade.
+    }
+  }
+
+  await setPaymentStatusWithFallback(
+    txRef,
+    full ? "refunded" : "partially_refunded",
+    {
+      ...metadata,
+      refunded_pesewas: newRefunded,
+      processed_refund_keys: [...processedKeys, refundKey],
+      dispute_open: false,
+      last_refund_at: new Date().toISOString(),
+    },
+  );
 }
 
 // ─── Router ───────────────────────────────────────────────────────────────────
@@ -1381,6 +2402,16 @@ const managerRateLimit = createRateLimiter({
   message: "Too many manager requests. Please wait and try again.",
 });
 const qrTokenRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 240 });
+const recoverPassRateLimit = createRateLimiter({
+  windowMs: 15 * 60_000,
+  max: 30,
+  message: "Too many pass recovery attempts. Please wait and try again.",
+});
+const rotateTokenRateLimit = createRateLimiter({
+  windowMs: 15 * 60_000,
+  max: 10,
+  message: "Too many token rotation attempts. Please wait and try again.",
+});
 const shareLinkRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 60 });
 const pinResetRateLimit = createRateLimiter({
   windowMs: 60 * 60_000,
@@ -1419,8 +2450,24 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       });
       return;
     }
+    if (!creator.emailConfirmed) {
+      res.status(403).json(emailNotConfirmedBody());
+      return;
+    }
+    if (nonGhsCurrency(body["currency"])) {
+      res.status(400).json({ error: NON_GHS_ERROR, code: "CURRENCY_NOT_SUPPORTED" });
+      return;
+    }
 
-    const categories = new Set(["gym", "school", "club", "corporate", "community"]);
+    const categories = new Set([
+      "gym",
+      "school",
+      "club",
+      "corporate",
+      "community",
+      "church",
+      "event",
+    ]);
     if (!categories.has(String(body["category"]))) {
       res.status(400).json({ error: "Choose a valid organization category." });
       return;
@@ -1502,6 +2549,7 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
       location: cappedString(body["location"], 200),
       managerName: cappedString(body["managerName"], 120) || "Admin",
       managerEmail,
+      currency: "GHS",
       managerUserId: creator.id,
       managerPin: hashManagerPin(managerPin),
       primaryColor: isHexColor(body["primaryColor"]) ? (body["primaryColor"] as string) : "#0F172A",
@@ -1558,6 +2606,10 @@ router.get("/organizations", async (req: Request, res: Response) => {
     res.status(401).json({ error: "Sign in required.", code: "MANAGER_JWT_REQUIRED" });
     return;
   }
+  if (!user.emailConfirmed) {
+    res.status(403).json(emailNotConfirmedBody());
+    return;
+  }
   const { data, error } = await db
     .from("organizations")
     .select("*")
@@ -1568,7 +2620,16 @@ router.get("/organizations", async (req: Request, res: Response) => {
     res.status(500).json({ error: "Failed to fetch organizations" });
     return;
   }
-  res.json({ organizations: (data ?? []).map((row: any) => managerOrgDTO(mapOrgFromDB(row))) });
+  const orgs = (data ?? []).map((row: any) => mapOrgFromDB(row));
+  // Live ACTIVE member counts for the dashboard (stored counter can lag).
+  await Promise.all(
+    orgs.map(async (org) => {
+      org.activeMemberCount = await countActiveMembers(org.id).catch(
+        () => org.activeMemberCount,
+      );
+    }),
+  );
+  res.json({ organizations: orgs.map((org) => managerOrgDTO(org)) });
 });
 
 // Get organization by ID or invite code (public DTO only).
@@ -1583,6 +2644,9 @@ router.get("/organizations/:id", async (req: Request, res: Response) => {
     res.status(404).json({ error: "Organization not found" });
     return;
   }
+  org.activeMemberCount = await countActiveMembers(org.id).catch(
+    () => org.activeMemberCount,
+  );
   const presentedInvite =
     query.toUpperCase() === (org.inviteCode || "").toUpperCase();
   res.json({
@@ -1676,7 +2740,22 @@ router.post("/paystack/pro-checkout", checkoutRateLimit, async (req: Request, re
             : "monthly";
     const amountPesewas = PRO_PRICE_PESEWAS[billingCycle];
 
+    if (nonGhsCurrency(body["currency"])) {
+      res.status(400).json({ error: NON_GHS_ERROR, code: "CURRENCY_NOT_SUPPORTED" });
+      return;
+    }
     const reference = `nascard_pro_${crypto.randomBytes(12).toString("hex")}`;
+    const recorded = await recordInitializedPayment({
+      reference,
+      kind: "pro",
+      amountPesewas,
+      email,
+      metadata: { billing_cycle: billingCycle },
+    });
+    if (recorded === "unavailable" && paymentsLedgerRequired()) {
+      res.status(503).json({ error: "Payment ledger is unavailable; checkout paused. Please try again shortly." });
+      return;
+    }
     const callbackUrl = `${apiBaseUrl()}/api/paystack/callback?reference=${encodeURIComponent(reference)}&type=pro`;
 
     const paystackRes = await paystackRequest("POST", "/transaction/initialize", {
@@ -1798,7 +2877,20 @@ router.post("/paystack/org-checkout", checkoutRateLimit, async (req: Request, re
       res.status(403).json({ error: "Checkout email must be the organization manager email." });
       return;
     }
+    if (nonGhsCurrency(body["currency"]) || nonGhsCurrency(org.currency)) {
+      res.status(400).json({ error: NON_GHS_ERROR, code: "CURRENCY_NOT_SUPPORTED" });
+      return;
+    }
     const checkoutUser = await authenticateSupabaseJwt(req);
+    if (
+      checkoutUser &&
+      org.managerUserId &&
+      checkoutUser.id === org.managerUserId &&
+      !checkoutUser.emailConfirmed
+    ) {
+      res.status(403).json(emailNotConfirmedBody());
+      return;
+    }
     const pinHeader = req.headers["x-manager-pin"];
     const pin = typeof pinHeader === "string" ? pinHeader.trim() : "";
     const jwtOwner = Boolean(checkoutUser && org.managerUserId && checkoutUser.id === org.managerUserId);
@@ -1826,6 +2918,18 @@ router.post("/paystack/org-checkout", checkoutRateLimit, async (req: Request, re
     // reference-based plan detection working; granting still binds to
     // the Paystack metadata, never to the reference string.
     const reference = `org_tier_${tier}_${billingCycle}_${crypto.randomBytes(12).toString("hex")}`;
+    const recorded = await recordInitializedPayment({
+      reference,
+      kind: "org",
+      amountPesewas,
+      email,
+      orgId: org.id,
+      metadata: { tier, billing_cycle: billingCycle },
+    });
+    if (recorded === "unavailable" && paymentsLedgerRequired()) {
+      res.status(503).json({ error: "Payment ledger is unavailable; checkout paused. Please try again shortly." });
+      return;
+    }
     const callbackUrl = `${apiBaseUrl()}/api/paystack/callback?reference=${encodeURIComponent(reference)}&type=org`;
 
     const paystackRes = await paystackRequest("POST", "/transaction/initialize", {
@@ -1887,17 +2991,13 @@ router.post(
           res.status(403).json({ valid: false, isPro: false, error: "Sign in with this email to restore Pro." });
           return;
         }
-        const { data: record } = await db
-          .from("pro_subscriptions")
-          .select("*")
-          .eq("email", email)
-          .maybeSingle();
+        const record = await fetchProByEmail(email);
         if (record && isProRecordActive(record)) {
           res.json({ valid: true, isPro: true, subscription: proSubscriptionDTO(record) });
           return;
         }
         if (record && record.status === "active") {
-          await db.from("pro_subscriptions").update({ status: "expired" }).eq("email", email);
+          await db.from("pro_subscriptions").update({ status: "expired" }).eq("email", record.email);
         }
         res.json({ valid: false, isPro: false });
         return;
@@ -1934,7 +3034,12 @@ router.post(
       const metadata = txMetadata(tx);
       const billingCycle: "monthly" | "annual" =
         metadata["billing_cycle"] === "annual" ? "annual" : "monthly";
-      const expectedAmount = PRO_PRICE_PESEWAS[billingCycle];
+      const expectedAmount = await boundAmountPesewas(
+        reference,
+        metadata,
+        PRO_PRICE_PESEWAS[billingCycle],
+        true,
+      );
 
       const bindingError =
         metadata["type"] !== "pro_subscription"
@@ -1972,18 +3077,14 @@ router.get("/pro/check-status", async (req: Request, res: Response) => {
     res.status(403).json({ isPro: false, error: "Sign in with this email to check Pro status." });
     return;
   }
-  const { data: record } = await db
-    .from("pro_subscriptions")
-    .select("*")
-    .eq("email", email)
-    .maybeSingle();
+  const record = await fetchProByEmail(email);
 
   if (record && isProRecordActive(record)) {
     res.json({ isPro: true, subscription: proSubscriptionDTO(record) });
     return;
   }
   if (record && record.status === "active") {
-    await db.from("pro_subscriptions").update({ status: "expired" }).eq("email", email);
+    await db.from("pro_subscriptions").update({ status: "expired" }).eq("email", record.email);
   }
   res.json({ isPro: false });
 });
@@ -2016,11 +3117,20 @@ router.post(
         return;
       }
       const body = isRecord(req.body) ? req.body : {};
+      if (nonGhsCurrency(body["currency"]) || nonGhsCurrency(org.currency)) {
+        res.status(400).json({ error: NON_GHS_ERROR, code: "CURRENCY_NOT_SUPPORTED" });
+        return;
+      }
       if (!inviteAcceptable(org, inviteFromRequest(req, body))) {
         res.status(403).json({
           error: "A valid, unexpired invite code from this organization is required to join.",
           code: "INVITE_REQUIRED",
         });
+        return;
+      }
+      const photoError = photoInputError(body["photoUri"]);
+      if (photoError) {
+        res.status(400).json({ error: photoError });
         return;
       }
       const email = normalizeEmail(body["email"]);
@@ -2038,28 +3148,62 @@ router.post(
         res.status(400).json({ error: formError });
         return;
       }
+      await autoExpireMembers(org.id);
+      // Duplicate = same EMAIL only. Same name + different email is a
+      // different person and is allowed. Active = 409 (no token ever
+      // returned here); revoked = blocked; expired = renewal checkout.
       const { data: dupRows, error: dupError } = await db
         .from("org_members")
-        .select("id, status, member_email, member_name")
+        .select("id, status, member_email")
         .eq("org_id", org.id)
-        .in("status", ["active", "revoked"]);
+        .in("status", ["active", "revoked", "expired"]);
       if (dupError) {
         res.status(503).json({ error: "Membership check unavailable. Please try again shortly." });
         return;
       }
-      if ((dupRows ?? []).some((r: any) =>
-        normalizeEmail(r.member_email) === email ||
-        String(r.member_name).trim().toLowerCase() === memberName.toLowerCase())) {
+      const sameEmail = (dupRows ?? []).filter(
+        (r: any) => normalizeEmail(r.member_email) === email,
+      );
+      if (sameEmail.some((r: any) => r.status === "active")) {
         res.status(409).json({
-          error: "A member with this name or email already exists in this organization. Contact the organization — do not pay again.",
+          error: "This email already has an active pass for this organization. Contact the organization — do not pay again.",
           code: "DUPLICATE_MEMBER",
         });
         return;
       }
+      if (sameEmail.some((r: any) => r.status === "revoked")) {
+        res.status(409).json({
+          error: "This email's pass for this organization was revoked. Contact the organization before paying.",
+          code: "MEMBER_REVOKED",
+        });
+        return;
+      }
+      const renewalRow = sameEmail.find((r: any) => r.status === "expired") ?? null;
       let activeCount: number;
       try { activeCount = await countActiveMembers(org.id); }
       catch { res.status(503).json({ error: "Membership check unavailable. Please try again shortly." }); return; }
-      if (activeCount >= effectiveMemberLimit(org)) {
+      // Reservation-ish limit check: recent initialized checkouts for
+      // other emails hold a slot for 30 minutes, so a burst of
+      // checkouts cannot all pay past the member limit.
+      let pendingReservations = 0;
+      const { data: pendingRows, error: pendingError } = await db
+        .from("payments")
+        .select("email")
+        .eq("kind", "member")
+        .eq("org_id", org.id)
+        .eq("status", "initialized")
+        .gte("created_at", new Date(Date.now() - 30 * 60_000).toISOString());
+      if (pendingError) {
+        if (paymentsLedgerRequired() && !isMissingTableError(pendingError)) {
+          res.status(503).json({ error: "Membership check unavailable. Please try again shortly." });
+          return;
+        }
+      } else {
+        pendingReservations = (pendingRows ?? []).filter(
+          (r: any) => normalizeEmail(r.email) !== email,
+        ).length;
+      }
+      if (activeCount + pendingReservations >= effectiveMemberLimit(org)) {
         res.status(409).json({ error: "This organization has reached its member limit." });
         return;
       }
@@ -2074,6 +3218,24 @@ router.post(
           : `${apiBaseUrl()}/api/paystack/callback?type=member`;
 
       const reference = `nascard_member_${crypto.randomBytes(12).toString("hex")}`;
+      const recorded = await recordInitializedPayment({
+        reference,
+        kind: "member",
+        amountPesewas,
+        email,
+        orgId: org.id,
+        metadata: {
+          fee_interval: org.membershipFeeInterval,
+          member_name: memberName,
+          custom_fields_data: sanitizeCustomFieldsData(body["customFieldsData"]),
+          photo_uri: sanitizePhotoUri(body["photoUri"]),
+          ...(renewalRow ? { renewal_of_member_id: renewalRow.id } : {}),
+        },
+      });
+      if (recorded === "unavailable" && paymentsLedgerRequired()) {
+        res.status(503).json({ error: "Payment ledger is unavailable; checkout paused. Please try again shortly." });
+        return;
+      }
       const paystackRes = await paystackRequest("POST", "/transaction/initialize", {
         email,
         amount: amountPesewas,
@@ -2089,6 +3251,8 @@ router.post(
           fee_interval: org.membershipFeeInterval,
           amount_pesewas: amountPesewas,
           custom_fields_data: sanitizeCustomFieldsData(body["customFieldsData"]),
+          photo_uri: photoUriForPaystackMetadata(sanitizePhotoUri(body["photoUri"])),
+          ...(renewalRow ? { renewal_of_member_id: renewalRow.id } : {}),
         },
       });
 
@@ -2103,6 +3267,8 @@ router.post(
         });
         return;
       }
+      // Release the reservation: this checkout never started.
+      await updatePaymentRow(reference, { status: "failed" });
       res.status(503).json({ error: "Payment gateway unavailable." });
     } catch {
       res.status(500).json({ error: "Failed to initialize payment." });
@@ -2206,7 +3372,12 @@ router.post(
         res.status(403).json({ valid: false, error: "This payment was not made by the organization manager." });
         return;
       }
-      const expectedAmount = ORG_PRICE_PESEWAS[tier][billingCycle];
+      const expectedAmount = await boundAmountPesewas(
+        reference,
+        metadata,
+        ORG_PRICE_PESEWAS[tier][billingCycle],
+        true,
+      );
       const bindingError =
         metadata["type"] !== "org_plan_upgrade"
           ? "This payment was not an organization plan payment."
@@ -2268,39 +3439,15 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
     const eventName = cappedString(event["event"], 80);
     const eventData = isRecord(event["data"]) ? event["data"] : {};
 
-    // Refunds / disputes: revoke the grant and claw back org credit.
+    // Refunds / disputes: see handleRefundDisputeEvent. Errors throw
+    // to the catch below -> 500 -> Paystack retries.
     if (
       eventName.startsWith("refund.") ||
       eventName.startsWith("charge.dispute") ||
+      eventName.startsWith("dispute.") ||
       eventName === "charge.refunded"
     ) {
-      const txRef = cappedString(
-        (eventData["transaction"] as any)?.reference ?? eventData["reference"],
-        200,
-      );
-      if (txRef && eventName !== "refund.failed") {
-        const disputed = eventName.startsWith("charge.dispute");
-        await db.from("payments").update({ status: disputed ? "disputed" : "refunded" }).eq("paystack_reference", txRef);
-        const { data: memberRow } = await db.from("org_members").select("*").eq("paystack_reference", txRef).maybeSingle();
-        if (memberRow) {
-          await db.from("org_members").update({ status: "revoked" }).eq("id", memberRow.id);
-          const org = await fetchOrgById(memberRow.org_id);
-          if (org) {
-            const gross = org.membershipFee;
-            const fee = Math.round(gross * 0.03 * 100) / 100;
-            await db.rpc("clawback_org_member_payment", { p_org_id: org.id, p_gross: gross, p_fee: fee });
-            await recountActiveMembers(org.id).catch(() => {});
-          }
-        }
-        await db.from("pro_subscriptions").update({ status: disputed ? "disputed" : "refunded" }).eq("reference", txRef);
-        const { data: orgRows } = await db.from("organizations").select("id, payout_history");
-        for (const row of orgRows ?? []) {
-          const history = Array.isArray(row.payout_history) ? row.payout_history : [];
-          if (history.some((e: any) => e?.bankName === ORG_PLAN_LEDGER_BANK_NAME && e?.reference === txRef)) {
-            await db.from("organizations").update({ tier: "starter", member_limit: TIER_MEMBER_LIMITS.starter, tier_expires_at: null }).eq("id", row.id);
-          }
-        }
-      }
+      await handleRefundDisputeEvent(eventName, eventData);
       res.sendStatus(200);
       return;
     }
@@ -2321,13 +3468,14 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
           if (entry.status !== "pending") break;
           const failed = eventName === "transfer.failed" || eventName === "transfer.reversed";
           const updated = history.map((e, i) => i === idx ? { ...e, status: failed ? ("failed" as const) : ("completed" as const) } : e);
-          await db.from("organizations").update({
+          const { error: transferUpdateError } = await db.from("organizations").update({
             payout_history: updated,
             ...(failed ? {
               net_balance: Math.round(((org.netBalance ?? 0) + entry.amount) * 100) / 100,
               total_withdrawn: Math.max(0, Math.round(((org.totalWithdrawn ?? 0) - entry.amount) * 100) / 100),
             } : {}),
           }).eq("id", org.id);
+          if (transferUpdateError) throw new Error("transfer settlement update failed");
           break;
         }
       }
@@ -2349,6 +3497,18 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
       return;
     }
 
+    // Permanent grant failures (already used / refunded / revoked /
+    // duplicate active pass) are acked; transient ones (processing,
+    // member limit, ledger/credit pending) return 500 for retry.
+    const permanentGrantFailure = (grant: { status: number; body?: any; error?: string }) => {
+      const code = String(grant.body?.code ?? "");
+      const message = String(grant.body?.error ?? grant.error ?? "");
+      return (
+        code === "PAYMENT_NOT_GRANTABLE" ||
+        /already been used|already has an active pass|was revoked|refunded or disputed/i.test(message)
+      );
+    };
+
     // Route strictly by the metadata type set at initialize time, with
     // the same amount/currency/email binding as the verify endpoints.
     // Binding mismatches are acknowledged (200) without granting, so
@@ -2358,7 +3518,12 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
       const memberEmail = normalizeEmail(metadata["member_email"]);
       const org = orgId ? await fetchOrgById(orgId) : null;
       if (org && isValidEmail(memberEmail)) {
-        const expectedAmount = pesewasFromGhs(org.membershipFee);
+        const expectedAmount = await boundAmountPesewas(
+          reference,
+          metadata,
+          pesewasFromGhs(org.membershipFee),
+          true,
+        );
         const bindingError = validatePaystackTx(tx, {
           reference,
           amountPesewas: expectedAmount,
@@ -2371,10 +3536,11 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
             cappedString(metadata["member_name"], 120) || memberEmail,
             memberEmail,
             sanitizeCustomFieldsData(metadata["custom_fields_data"]),
-            null,
+            sanitizePhotoUri(metadata["photo_uri"]),
             expectedAmount,
+            txPaystackFeePesewas(tx),
           );
-          if (grant.ok === false && grant.status >= 409) {
+          if (grant.ok === false && grant.status >= 409 && !permanentGrantFailure(grant)) {
             // Paid but not granted (limit/processing/ledger): 500 so
             // Paystack retries instead of silently dropping the grant.
             res.status(500).send("Grant pending");
@@ -2388,13 +3554,18 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
       const email = normalizeEmail(metadata["user_email"]);
       const billingCycle: "monthly" | "annual" =
         metadata["billing_cycle"] === "annual" ? "annual" : "monthly";
-      const expectedAmount = PRO_PRICE_PESEWAS[billingCycle];
+      const expectedAmount = await boundAmountPesewas(
+        reference,
+        metadata,
+        PRO_PRICE_PESEWAS[billingCycle],
+        true,
+      );
       if (
         isValidEmail(email) &&
         !validatePaystackTx(tx, { reference, amountPesewas: expectedAmount, email })
       ) {
         const grant = await grantProSubscription(email, reference, billingCycle, expectedAmount);
-        if (grant.ok === false && grant.status >= 409) { res.status(500).send("Grant pending"); return; }
+        if (grant.ok === false && grant.status >= 409 && !permanentGrantFailure(grant)) { res.status(500).send("Grant pending"); return; }
       } else {
         console.warn("[WEBHOOK] Pro payment binding mismatch; not granted.");
       }
@@ -2406,10 +3577,15 @@ router.post("/paystack/webhook", async (req: Request, res: Response) => {
       const email = normalizeEmail(metadata["admin_email"]);
       const org = orgId ? await fetchOrgById(orgId) : null;
       if (org && (tier === "pro" || tier === "enterprise") && isValidEmail(email) && email === normalizeEmail(org.managerEmail)) {
-        const expectedAmount = ORG_PRICE_PESEWAS[tier][billingCycle];
+        const expectedAmount = await boundAmountPesewas(
+          reference,
+          metadata,
+          ORG_PRICE_PESEWAS[tier][billingCycle],
+          true,
+        );
         if (!validatePaystackTx(tx, { reference, amountPesewas: expectedAmount, email })) {
           const grant = await grantOrgTier(org, tier, billingCycle, reference, expectedAmount, email);
-          if (grant.ok === false && grant.status >= 409) { res.status(500).send("Grant pending"); return; }
+          if (grant.ok === false && grant.status >= 409 && !permanentGrantFailure(grant)) { res.status(500).send("Grant pending"); return; }
         } else {
           console.warn("[WEBHOOK] Org plan binding mismatch; not granted.");
         }
@@ -2451,9 +3627,9 @@ router.post(
         res.status(404).json({ error: "Organization not found" });
         return;
       }
-      const expectedAmount = pesewasFromGhs(org.membershipFee);
-      if (!isPositiveIntPesewas(expectedAmount)) {
-        res.status(400).json({ error: "Organization membership fee is invalid." });
+      const photoError = photoInputError(body["photoUri"]);
+      if (photoError) {
+        res.status(400).json({ error: photoError });
         return;
       }
 
@@ -2467,6 +3643,17 @@ router.post(
       }
 
       const metadata = txMetadata(tx);
+      // Bind to the amount recorded at initialize, not today's fee.
+      const expectedAmount = await boundAmountPesewas(
+        reference,
+        metadata,
+        pesewasFromGhs(org.membershipFee),
+        true,
+      );
+      if (!isPositiveIntPesewas(expectedAmount)) {
+        res.status(400).json({ error: "Organization membership fee is invalid." });
+        return;
+      }
       const memberEmail = normalizeEmail(metadata["member_email"]);
       const bodyEmail = normalizeEmail(body["memberEmail"]);
       const bindingError =
@@ -2498,8 +3685,9 @@ router.post(
         cappedString(metadata["member_name"], 120) || memberEmail,
         memberEmail,
         customFieldsData,
-        sanitizePhotoUri(body["photoUri"]),
+        sanitizePhotoUri(body["photoUri"]) ?? sanitizePhotoUri(metadata["photo_uri"]),
         expectedAmount,
+        txPaystackFeePesewas(tx),
       );
       if (result.ok === false) {
         res.status(result.status).json({ error: result.error });
@@ -2515,6 +3703,176 @@ router.post(
       });
     } catch {
       res.status(500).json({ error: "Payment verification error." });
+    }
+  },
+);
+
+
+// ─── Recover a paid pass (reference + email) ──────────────────────────────────
+// For a payer who lost the pass (new phone, crash after payment). The
+// Paystack reference is high-entropy and must match BOTH the member
+// row / successful ledger row AND the payer email; anything else is a
+// generic 404 with no token. Response mirrors payment/verify:
+// { member, issuedCard, organization, amountPaid }.
+router.post(
+  "/organizations/:id/recover-pass",
+  recoverPassRateLimit,
+  async (req: Request, res: Response) => {
+    try {
+      const orgId = cappedString(req.params["id"], 128);
+      const body = isRecord(req.body) ? req.body : {};
+      const reference = cappedString(body["reference"], 200);
+      const email = normalizeEmail(body["email"] ?? body["memberEmail"]);
+      if (!reference || !isValidEmail(email)) {
+        res.status(400).json({ error: "Payment reference and the email used to pay are required." });
+        return;
+      }
+      const org = orgId ? await fetchOrgById(orgId) : null;
+      if (!org) {
+        res.status(404).json({ error: "Organization not found" });
+        return;
+      }
+      const notFound = () =>
+        res.status(404).json({
+          error: "No paid pass was found for that reference and email in this organization.",
+          code: "PASS_NOT_FOUND",
+        });
+
+      const ledger = await fetchLedgerRow(reference);
+      if (
+        ledger &&
+        (ledger.kind !== "member" ||
+          (ledger.org_id ?? null) !== org.id ||
+          normalizeEmail(ledger.email) !== email)
+      ) {
+        notFound();
+        return;
+      }
+      if (
+        ledger &&
+        ["refunded", "disputed", "refund_pending", "failed"].includes(String(ledger.status))
+      ) {
+        res.status(403).json({
+          error:
+            "This payment was refunded, disputed or failed, so the pass cannot be recovered from it. Contact the organization — do not pay again until this is resolved.",
+          code: "PAYMENT_NOT_GRANTABLE",
+        });
+        return;
+      }
+
+      const { data: memberRow, error: memberError } = await db
+        .from("org_members")
+        .select("*")
+        .eq("paystack_reference", reference)
+        .eq("org_id", org.id)
+        .maybeSingle();
+      if (memberError) {
+        res.status(503).json({ error: "Pass recovery is unavailable. Please try again shortly." });
+        return;
+      }
+
+      if (memberRow) {
+        const member = mapMemberFromDB(memberRow);
+        if (normalizeEmail(member.memberEmail) !== email) {
+          notFound();
+          return;
+        }
+        if (member.status === "revoked") {
+          res.status(403).json({
+            error: "This pass was revoked and cannot be recovered. Contact the organization.",
+            code: "MEMBER_REVOKED",
+            status: member.status,
+          });
+          return;
+        }
+        if (
+          member.status === "expired" ||
+          (member.expiresAt && new Date(member.expiresAt).getTime() < Date.now())
+        ) {
+          res.status(410).json({
+            error: "This pass has expired. Renew with a new payment to reactivate it.",
+            code: "PASS_EXPIRED",
+            status: "expired",
+          });
+          return;
+        }
+        // Active pass: reuse the grant path to complete any missing
+        // org credit, then return the same payload as verify.
+        const amountPesewas =
+          ledger && isPositiveIntPesewas(ledger.amount_pesewas)
+            ? ledger.amount_pesewas
+            : pesewasFromGhs(org.membershipFee);
+        const result = await processSuccessfulMemberPayment(
+          org,
+          reference,
+          member.memberName,
+          email,
+          member.customFieldsData,
+          member.photoUri ?? null,
+          amountPesewas,
+          null,
+        );
+        if (result.ok === false) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        const freshOrg = (await fetchOrgById(org.id)) ?? org;
+        res.json({
+          member: result.member,
+          issuedCard: result.issuedCard,
+          organization: publicOrgDTO(freshOrg),
+          amountPaid: amountPesewas / 100,
+        });
+        return;
+      }
+
+      // No member row: only a successful ledger payment can mint the
+      // pass here (crash between payment and grant). Identity and
+      // form data come from the ledger metadata recorded at checkout.
+      if (!ledger) {
+        notFound();
+        return;
+      }
+      if (ledger.status === "claimed" || ledger.status === "initialized") {
+        res.status(409).json({
+          error: "This payment is still being activated. Wait a few seconds and try recovery again — do not pay again.",
+          code: "PAYMENT_PROCESSING",
+        });
+        return;
+      }
+      if (ledger.status !== "successful" && ledger.status !== "partially_refunded") {
+        notFound();
+        return;
+      }
+      const metadata = ledgerMetadata(ledger);
+      const amountPesewas = isPositiveIntPesewas(ledger.amount_pesewas)
+        ? ledger.amount_pesewas
+        : pesewasFromGhs(org.membershipFee);
+      const result = await processSuccessfulMemberPayment(
+        org,
+        reference,
+        cappedString(metadata["member_name"], 120) || email,
+        email,
+        sanitizeCustomFieldsData(metadata["custom_fields_data"]),
+        sanitizePhotoUri(metadata["photo_uri"]),
+        amountPesewas,
+        isPositiveIntPesewas(metadata["paystack_fee_pesewas"])
+          ? (metadata["paystack_fee_pesewas"] as number)
+          : null,
+      );
+      if (result.ok === false) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      const freshOrg = (await fetchOrgById(org.id)) ?? org;
+      res.json({
+        member: result.member,
+        issuedCard: result.issuedCard,
+        organization: publicOrgDTO(freshOrg),
+        amountPaid: amountPesewas / 100,
+      });
+    } catch {
+      res.status(500).json({ error: "Pass recovery failed. Please try again shortly." });
     }
   },
 );
@@ -2555,6 +3913,11 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
       res.status(400).json({ error: "A valid member email is required." });
       return;
     }
+    const photoError = photoInputError(body["photoUri"]);
+    if (photoError) {
+      res.status(400).json({ error: photoError });
+      return;
+    }
     const customFieldsData = sanitizeCustomFieldsData(body["customFieldsData"]);
     const photoUri = sanitizePhotoUri(body["photoUri"]);
     const formError = validateMemberForm(org, customFieldsData, photoUri);
@@ -2563,38 +3926,82 @@ router.post("/organizations/:id/join", joinRateLimit, async (req: Request, res: 
       return;
     }
 
+    await autoExpireMembers(orgId);
     const { data: existingRows, error: existingError } = await db
       .from("org_members")
       .select("*")
       .eq("org_id", orgId)
-      .in("status", ["active", "revoked"]);
+      .in("status", ["active", "revoked", "expired"]);
     if (existingError) {
       res.status(503).json({ error: "Membership check unavailable. Please try again shortly." });
       return;
     }
     const existingMembers = (existingRows ?? []).map(mapMemberFromDB);
-
-    // Duplicate (email or name, active or revoked): never return the
-    // existing pass/token — knowing an email is not proof of ownership.
-    const duplicate = existingMembers.find(
-      (m) =>
-        normalizeEmail(m.memberEmail) === memberEmail ||
-        m.memberName.trim().toLowerCase() === memberName.toLowerCase(),
+    // Duplicate = same EMAIL only (same name, different email is a
+    // different person). Never return the existing pass/token —
+    // knowing an email is not proof of ownership (email-steal closed).
+    const sameEmail = existingMembers.filter(
+      (m) => normalizeEmail(m.memberEmail) === memberEmail,
     );
-    if (duplicate) {
+    if (sameEmail.some((m) => m.status === "active")) {
       res.status(409).json({
         error:
-          "A member with this name or email already exists in this organization. Contact the organization if this is you.",
+          "This email already has an active pass for this organization. Contact the organization if this is you.",
         code: "DUPLICATE_MEMBER",
       });
       return;
     }
+    if (sameEmail.some((m) => m.status === "revoked")) {
+      res.status(409).json({
+        error:
+          "This email's pass for this organization was revoked. Contact the organization if this is you.",
+        code: "MEMBER_REVOKED",
+      });
+      return;
+    }
+    const renewalRow = sameEmail.find((m) => m.status === "expired") ?? null;
 
     const activeCount = existingMembers.filter((m) => m.status === "active").length;
     if (activeCount >= effectiveMemberLimit(org)) {
       res.status(409).json({
         error: "This organization has reached its member limit.",
         code: "MEMBER_LIMIT_REACHED",
+      });
+      return;
+    }
+
+    if (renewalRow) {
+      // Expired member rejoining a free org: renew in place, fresh token.
+      const renewed: OrgMember = {
+        ...renewalRow,
+        memberName,
+        customFieldsData:
+          Object.keys(customFieldsData).length > 0
+            ? customFieldsData
+            : renewalRow.customFieldsData,
+        photoUri: photoUri ?? renewalRow.photoUri ?? null,
+        status: "active",
+        verificationToken: generateVerificationToken(),
+        joinedAt: new Date().toISOString(),
+        expiresAt: calcExpiresAt(org.membershipFeeInterval),
+        paymentStatus: "free",
+      };
+      const { data: updated, error: renewError } = await db
+        .from("org_members")
+        .update(mapMemberToDB(renewed))
+        .eq("id", renewalRow.id)
+        .eq("status", "expired")
+        .select("id");
+      if (renewError || !updated || updated.length === 0) {
+        res.status(409).json({ error: "This membership changed while renewing. Please try again." });
+        return;
+      }
+      await recountActiveMembers(org.id).catch(() => {});
+      const freshOrg = (await fetchOrgById(org.id)) ?? org;
+      res.status(201).json({
+        member: renewed,
+        issuedCard: { id: renewed.cardId, ...issueCard(org, renewed) },
+        organization: publicOrgDTO(freshOrg),
       });
       return;
     }
@@ -2654,6 +4061,8 @@ router.get(
     }
     const members = (membersData ?? []).map(mapMemberFromDB);
     const freshOrg = (await fetchOrgById(org.id)) ?? org;
+    // Dashboard counts are ACTIVE members only, counted live.
+    freshOrg.activeMemberCount = members.filter((m) => m.status === "active").length;
 
     res.json({
       organization: managerOrgDTO(freshOrg),
@@ -2715,8 +4124,8 @@ router.post(
         .from("org_members").select("member_email, member_name, status")
         .eq("org_id", org.id).in("status", ["active", "revoked"]);
       if (existingError) { res.status(503).json({ error: "Membership check unavailable." }); return; }
+      // Duplicate = same email only; same name + different email is fine.
       const seenEmails = new Set((existingRows ?? []).map((r: any) => normalizeEmail(r.member_email)).filter(Boolean));
-      const seenNames = new Set((existingRows ?? []).map((r: any) => String(r.member_name).trim().toLowerCase()));
       const records: OrgMember[] = [];
       for (const raw of incoming) {
         if (!isRecord(raw)) {
@@ -2733,12 +4142,11 @@ router.post(
           res.status(400).json({ error: `A valid member email is required for "${memberName}".` });
           return;
         }
-        if (seenEmails.has(memberEmail) || seenNames.has(memberName.toLowerCase())) {
+        if (seenEmails.has(memberEmail)) {
           res.status(409).json({ error: `Duplicate member in import or roster: "${memberName}". Nothing was imported.`, code: "DUPLICATE_MEMBER" });
           return;
         }
         seenEmails.add(memberEmail);
-        seenNames.add(memberName.toLowerCase());
         records.push({
           id: randomId("mem"),
           orgId: org.id,
@@ -2771,9 +4179,9 @@ router.post(
       res.json({
         success: true,
         importedCount: records.length,
-        // Server-issued records are the only real passes; client must
-        // cache these, never its locally invented rows.
-        members: records,
+        // Roster DTOs only: verification tokens are NEVER returned to
+        // the manager (a leaked import response must not mint passes).
+        members: records.map(rosterMemberDTO),
         organization: managerOrgDTO(freshOrg),
       });
     } catch {
@@ -2828,6 +4236,10 @@ router.post(
       }
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user.id)) {
         res.status(401).json({ error: "Invalid account identity.", code: "MANAGER_JWT_REQUIRED" });
+        return;
+      }
+      if (!user.emailConfirmed) {
+        res.status(403).json(emailNotConfirmedBody());
         return;
       }
 
@@ -2993,6 +4405,8 @@ function verifySignedQrToken(token: string, secret: string): QrPayload | null {
   return payload;
 }
 
+const qrMintByMember = new Map<string, { count: number; resetAt: number }>();
+
 router.post(
   "/organizations/:id/qr-token",
   qrTokenRateLimit,
@@ -3050,6 +4464,22 @@ router.post(
         res.status(403).json({ error: "This pass is not active.", code: "PASS_INACTIVE" });
         return;
       }
+      // Per-member mint limit on top of the per-IP limiter: a leaked
+      // static token cannot mint rolling QRs at unlimited rate.
+      const mintNow = Date.now();
+      if (qrMintByMember.size > 10_000) {
+        for (const [key, bucket] of qrMintByMember) {
+          if (bucket.resetAt <= mintNow) qrMintByMember.delete(key);
+        }
+      }
+      const mintBucket = qrMintByMember.get(member.id);
+      if (!mintBucket || mintBucket.resetAt <= mintNow) {
+        qrMintByMember.set(member.id, { count: 1, resetAt: mintNow + 15 * 60_000 });
+      } else if (++mintBucket.count > 30) {
+        res.setHeader("Retry-After", String(Math.ceil((mintBucket.resetAt - mintNow) / 1000)));
+        res.status(429).json({ error: "Too many QR code requests for this pass. Please wait and try again.", code: "RATE_LIMITED" });
+        return;
+      }
 
       const iat = Math.floor(Date.now() / 1000);
       const payload: QrPayload = {
@@ -3067,6 +4497,80 @@ router.post(
       });
     } catch {
       res.status(500).json({ error: "Failed to issue QR token." });
+    }
+  },
+);
+
+
+// ─── Rotate member verification token ─────────────────────────────────────────
+// A leaked static token can be killed by its holder: present the old
+// token, get a fresh one; the old token stops working immediately for
+// qr-token minting and static verification. (Already-minted signed
+// nq1 QRs live out their <=60s expiry.) Rate-limited; CAS update so
+// two concurrent rotations cannot both win.
+router.post(
+  "/organizations/:id/rotate-token",
+  rotateTokenRateLimit,
+  async (req: Request, res: Response) => {
+    try {
+      const orgId = cappedString(req.params["id"], 128);
+      const body = isRecord(req.body) ? req.body : {};
+      const memberId = cappedString(body["memberId"], 128);
+      const verificationToken =
+        typeof body["verificationToken"] === "string" ? body["verificationToken"].trim() : "";
+      if (!orgId || !verificationToken) {
+        res.status(400).json({ error: "verificationToken is required." });
+        return;
+      }
+      let query = db.from("org_members").select("*").eq("org_id", orgId);
+      query = memberId
+        ? query.eq("id", memberId)
+        : query.eq("verification_token", verificationToken);
+      const { data: memberRow, error } = await query.maybeSingle();
+      if (error) {
+        res.status(503).json({ error: "Token rotation is unavailable. Please try again shortly." });
+        return;
+      }
+      if (!memberRow) {
+        res.status(404).json({ error: "Member not found in this organization." });
+        return;
+      }
+      const member = mapMemberFromDB(memberRow);
+      if (!constantTimeEqual(verificationToken, member.verificationToken)) {
+        res.status(403).json({ error: "Verification token does not match this member." });
+        return;
+      }
+      if (member.status === "revoked") {
+        res.status(403).json({ error: "This pass was revoked and its token cannot be rotated.", code: "MEMBER_REVOKED" });
+        return;
+      }
+      const newToken = generateVerificationToken();
+      const { data: updated, error: updateError } = await db
+        .from("org_members")
+        .update({ verification_token: newToken })
+        .eq("id", member.id)
+        .eq("org_id", orgId)
+        .eq("verification_token", member.verificationToken)
+        .select("id");
+      if (updateError) {
+        res.status(500).json({ error: "Token rotation failed. Please try again shortly." });
+        return;
+      }
+      if (!updated || updated.length === 0) {
+        res.status(409).json({ error: "This token was already rotated. Use the newest token." });
+        return;
+      }
+      const org = await fetchOrgById(orgId);
+      const rotated = { ...member, verificationToken: newToken };
+      res.json({
+        ok: true,
+        memberId: member.id,
+        verificationToken: newToken,
+        member: rotated,
+        ...(org ? { issuedCard: { id: member.cardId, ...issueCard(org, rotated) } } : {}),
+      });
+    } catch {
+      res.status(500).json({ error: "Token rotation failed. Please try again shortly." });
     }
   },
 );
@@ -3576,6 +5080,25 @@ router.post(
       if (!org) {
         res.json({ valid: false, reason: "UNKNOWN_TOKEN", message: "No record found." });
         return;
+      }
+
+      // Payment freeze: a disputed / refund-pending payment freezes
+      // the pass at the gate without revoking it; resolution unfreezes.
+      if (member.paystackReference) {
+        const ledger = await fetchLedgerRow(member.paystackReference);
+        if (ledger && (ledger.status === "disputed" || ledger.status === "refund_pending")) {
+          res.json({
+            valid: false,
+            reason: ledger.status === "disputed" ? "PAYMENT_DISPUTED" : "REFUND_PENDING",
+            message:
+              ledger.status === "disputed"
+                ? "This pass is frozen while its payment is disputed."
+                : "This pass is frozen while its payment refund is pending.",
+            member: verifyMemberDTO(member),
+            organization: publicOrgDTO(org),
+          });
+          return;
+        }
       }
 
       if (member.status !== "active") {

@@ -16,7 +16,13 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useCards } from '@/contexts/CardContext';
-import { useOrg } from '@/contexts/OrgContext';
+import {
+  formatInviteExpiry,
+  getPendingPayment,
+  useOrg,
+  type PendingPayment,
+} from '@/contexts/OrgContext';
+import { useAuth } from '@/contexts/AuthContext';
 import { useColors } from '@/hooks/useColors';
 
 interface OrgHubScreenProps {
@@ -28,11 +34,16 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { managedOrgs, getOrgDetails, loadLocalManagedOrgs } = useOrg();
+  const { user } = useAuth();
+  const [pendingPayment, setPendingPayment] = useState<PendingPayment | null>(null);
   const { cards } = useCards();
 
   useFocusEffect(
     useCallback(() => {
       loadLocalManagedOrgs();
+      getPendingPayment().then((pending) =>
+        setPendingPayment(pending?.kind === 'member' ? pending : null),
+      );
     }, [loadLocalManagedOrgs])
   );
 
@@ -146,6 +157,35 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
         </TouchableOpacity>
       </View>
 
+      {/* Account row: sign-in is how managers get their orgs back on a
+          new device; members do not need an account to claim a pass. */}
+      <TouchableOpacity
+        onPress={() => router.push('/auth' as any)}
+        accessibilityLabel={user ? 'Your account' : 'Sign in or create account'}
+        accessibilityRole="button"
+        style={[
+          styles.accountRow,
+          { backgroundColor: colors.card, borderColor: colors.border },
+        ]}
+      >
+        <Ionicons
+          name={user ? 'person-circle' : 'person-circle-outline'}
+          size={22}
+          color={colors.primary}
+        />
+        <View style={{ flex: 1 }}>
+          <Text style={[styles.accountTitle, { color: colors.foreground }]} numberOfLines={1}>
+            {user ? user.email : 'Sign in / Create account'}
+          </Text>
+          <Text style={[styles.accountSub, { color: colors.mutedForeground }]}>
+            {user
+              ? 'Your organizations are tied to this account.'
+              : 'Required to create an organization and manage it on any device.'}
+          </Text>
+        </View>
+        <Ionicons name="chevron-forward" size={18} color={colors.mutedForeground} />
+      </TouchableOpacity>
+
       <ScrollView
         contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 48 }]}
         showsVerticalScrollIndicator={false}
@@ -153,6 +193,31 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
         {/* ── TAB 1: JOIN DIGITAL PASS ── */}
         {activeTab === 'join' && (
           <View style={styles.tabContent}>
+            {pendingPayment ? (
+              <TouchableOpacity
+                onPress={() => router.push(`/org/join/${encodeURIComponent(pendingPayment.orgId)}` as any)}
+                accessibilityLabel="Recover an unfinished payment"
+                accessibilityRole="button"
+                style={[styles.claimBox, { backgroundColor: colors.card, borderColor: colors.primary }]}
+              >
+                <View style={styles.claimHeader}>
+                  <View style={[styles.claimIcon, { backgroundColor: colors.primary + '18' }]}>
+                    <Ionicons name="shield-checkmark-outline" size={20} color={colors.primary} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.claimTitle, { color: colors.foreground }]}>
+                      Unfinished payment
+                    </Text>
+                    <Text style={[styles.claimSub, { color: colors.mutedForeground }]}>
+                      Reference {pendingPayment.reference}. If you already paid, tap to recover
+                      your pass — do not pay again.
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={18} color={colors.mutedForeground} />
+                </View>
+              </TouchableOpacity>
+            ) : null}
+
             {/* Quick Claim Box */}
             <View style={[styles.claimBox, { backgroundColor: colors.card, borderColor: colors.border }]}>
               <View style={styles.claimHeader}>
@@ -301,8 +366,28 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
                   <Ionicons name="business-outline" size={32} color={colors.mutedForeground} />
                   <Text style={[styles.emptyTitle, { color: colors.foreground }]}>No organizations created yet</Text>
                   <Text style={[styles.emptySub, { color: colors.mutedForeground }]}>
-                    Tap "Launch Card Studio" above to create your organization and invite members to claim digital cards.
+                    {user
+                      ? 'Tap "Launch Card Studio" above to create your organization and invite members to claim digital cards. Organizations you created with this account on another device appear here automatically.'
+                      : 'Sign in first: organizations are tied to your account, so signing in brings back any organization you manage on another device. Then tap "Launch Card Studio" to create one.'}
                   </Text>
+                  {!user ? (
+                    <TouchableOpacity
+                      onPress={() => router.push('/auth' as any)}
+                      accessibilityLabel="Sign in or create account"
+                      accessibilityRole="button"
+                      style={{
+                        backgroundColor: colors.primary,
+                        paddingHorizontal: 24,
+                        paddingVertical: 12,
+                        borderRadius: 12,
+                        marginTop: 4,
+                      }}
+                    >
+                      <Text style={{ color: colors.primaryForeground, fontFamily: 'Inter_700Bold' }}>
+                        Sign In / Create Account
+                      </Text>
+                    </TouchableOpacity>
+                  ) : null}
                 </View>
               ) : (
                 managedOrgs.map((org) => (
@@ -342,6 +427,19 @@ export default function OrgHubScreen({ isTabScreen = false }: OrgHubScreenProps)
                           Code: <Text style={{ fontFamily: 'Inter_700Bold', color: colors.foreground }}>{org.inviteCode || '—'}</Text>
                         </Text>
                       </View>
+                      {formatInviteExpiry(org) ? (
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontFamily: 'Inter_400Regular',
+                            color: formatInviteExpiry(org)?.startsWith('Invite expired')
+                              ? '#EF4444'
+                              : colors.mutedForeground,
+                          }}
+                        >
+                          {formatInviteExpiry(org)}
+                        </Text>
+                      ) : null}
                     </View>
                     <Ionicons name="chevron-forward" size={18} color={colors.mutedForeground} />
                   </TouchableOpacity>
@@ -387,6 +485,19 @@ const styles = StyleSheet.create({
     borderRadius: 10,
   },
   segmentText: { fontSize: 13, fontFamily: 'Inter_700Bold' },
+  accountRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: 16,
+    marginTop: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  accountTitle: { fontSize: 14, fontFamily: 'Inter_700Bold' },
+  accountSub: { fontSize: 11, fontFamily: 'Inter_400Regular', marginTop: 1 },
   scroll: { padding: 16, gap: 16 },
   tabContent: { gap: 16 },
 

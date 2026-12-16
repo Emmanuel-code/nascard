@@ -82,6 +82,7 @@ export interface Organization {
   // Only present on manager/creator DTOs and when fetched by invite code;
   // the public org DTO omits it.
   inviteCode?: string;
+  inviteExpiresAt?: string | null;
   createdAt: string;
   managerPin?: string;
   totalGrossRevenue?: number;

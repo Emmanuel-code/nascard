@@ -242,12 +242,22 @@ export async function authenticateSupabaseJwt(req: Request): Promise<JwtUser | n
       id: data.user.id,
       email: data.user.email ?? null,
       emailConfirmed: Boolean(
-        (data.user as { email_confirmed_at?: string | null }).email_confirmed_at,
+        (data.user as { email_confirmed_at?: string | null }).email_confirmed_at ||
+          (data.user as { confirmed_at?: string | null }).confirmed_at,
       ),
     };
   } catch {
     return null;
   }
+}
+
+/** Shared 403 body for an unconfirmed-email account on manager surfaces. */
+export function emailNotConfirmedBody(): { error: string; code: string } {
+  return {
+    error:
+      "Confirm your email address first: check your inbox for the confirmation link, then sign in again. Organization management is blocked until your email is confirmed.",
+    code: "EMAIL_NOT_CONFIRMED",
+  };
 }
 
 /**
@@ -309,6 +319,10 @@ export async function requireManagerAuth(
       const ownerId =
         typeof orgRow.manager_user_id === "string" ? orgRow.manager_user_id : null;
       if (user && ownerId && user.id === ownerId) {
+        if (!user.emailConfirmed) {
+          res.status(403).json(emailNotConfirmedBody());
+          return;
+        }
         res.locals["organizationRow"] = orgRow;
         res.locals["managerAuthMethod"] = "jwt";
         res.locals["managerUserId"] = user.id;

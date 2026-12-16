@@ -49,6 +49,7 @@ function RootLayoutNav() {
       />
       <Stack.Screen name="share/[token]" />
       <Stack.Screen name="backup" options={{ presentation: 'modal' }} />
+      <Stack.Screen name="auth" options={{ presentation: 'modal', animation: 'slide_from_bottom' }} />
       <Stack.Screen name="org" />
     </Stack>
   );

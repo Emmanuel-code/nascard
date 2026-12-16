@@ -13,8 +13,14 @@ test below passes against the live database with a test org and
 Paystack test payments. Companion: `docs/PHASE2-DEPLOY.md`
 (2026-12-13, still governs manager JWT auth, share links, PIN reset).
 
-Migration: `supabase/migrations/20261216000000_org_identity_payments.sql`
-(apply after `20261213000000_phase2.sql`). It is idempotent-ish and
+Migrations, in order: `20261213000000_phase2.sql`, then
+`20261216000000_org_identity_payments.sql`, then
+`20261216010000_reaudit_fixes.sql` (re-audit second pass, below).
+Apply migrations BEFORE deploying the matching API code: initialized
+checkout rows and the `partially_refunded` / `refund_pending` ledger
+statuses need the widened status check, and the once-only money RPCs
+need to exist for atomic credit/clawback (the API falls back to
+CAS-guarded legacy RPCs pre-migration, which is weaker). It is idempotent-ish and
 **fails loudly** on duplicate data that would violate the new unique
 indexes — that failure is the feature. Cleanup queries are in the
 migration comments, section by section.
@@ -181,3 +187,115 @@ off**, and no partner/funder-facing claim of production security.
   deploy, not optional.
 - Rate limits remain in-memory/per-instance; ownership transfer
   remains manual (phase-2 residuals still apply).
+
+## Re-audit second pass (2026-12-16, later same day)
+
+Code + migration `20261216010000_reaudit_fixes.sql`. Same status
+honesty as above: **not production-proven, balances zero,
+withdrawals off** until the smoke test passes live.
+
+- **Categories:** `church` and `event` accepted (API type + create
+  set + DB check).
+- **Email confirmation:** org creation, claim-ownership, manager JWT
+  auth, org list and org checkout require a confirmed email;
+  unconfirmed gets 403 `EMAIL_NOT_CONFIRMED` with a clear message.
+- **Currency:** GHS only, honestly. Creating an org or starting a
+  checkout with a non-GHS currency is rejected 400
+  `CURRENCY_NOT_SUPPORTED` (this includes free non-GHS orgs — the
+  client must not offer other currencies until multi-currency ships).
+  DB check `currency = 'GHS'`.
+- **Initialized checkouts:** pro/org/member checkout records an
+  `initialized` ledger row (amount + identity + form data). Grants
+  bind to that recorded amount, not today's fee/catalog, so a price
+  change between checkout and verify neither rejects nor re-prices a
+  paid payment. Member initialize pre-checks duplicate-by-email and
+  the member limit counting recent (30 min) initialized checkouts of
+  other emails as reservations. Earlier checkout links are not
+  superseded; they can still be paid and granted.
+- **Claim wedge:** a `claimed` ledger row older than 30s is taken
+  over by CAS on `claimed_at`; `initialized` rows transition to
+  `claimed` by CAS; `successful` rows with no grant re-grant
+  idempotently. A payer retrying verify after a crash recovers
+  instead of being wedged on 409 forever. Refunded/disputed/failed
+  payments can never grant again (`PAYMENT_NOT_GRANTABLE`).
+- **Member credit:** deduction is max(3% platform fee, Paystack's
+  own fee from the transaction), so the org's net never exceeds
+  settlement. Credit is once-only via
+  `credit_org_member_payment_once` (ledger-row lock + `credited_at`
+  + counters in one transaction). A credit failure returns a
+  retryable 500 ("verify again — do not pay again"), never silent
+  success; the retry completes the missing credit.
+- **Refunds/disputes:** duplicate deliveries are no-ops
+  (`processed_refund_keys` + `clawback_org_member_payment_once`).
+  Partial refunds claw back only the refunded slice (of the amount
+  actually credited, not today's fee) and keep the pass/plan active.
+  `refund.pending` and `dispute.created` only mark/freeze (ledger
+  status; scanner `/verify` returns `PAYMENT_DISPUTED` /
+  `REFUND_PENDING`); `refund.failed` restores the prior status;
+  dispute resolved in the merchant's favour unfreezes, lost means
+  full reversal. Full refunds revoke the member/Pro and downgrade
+  the org tier **only when the refunded reference is still current**
+  (`organizations.current_plan_reference`, falling back to the
+  latest org-plan ledger entry; Pro only when the reference is still
+  the subscription's). Handler errors throw → webhook 500 →
+  Paystack retries. Permanent grant failures on `charge.success`
+  (already used/refunded/revoked) are acked instead of retrying
+  forever; transient ones still 500.
+- **Duplicates/renewal:** duplicate means same **email** only; same
+  name + different email is allowed everywhere (join, initialize,
+  bulk). Expired members renew in place (same row/card, fresh
+  verification token, new expiry) via paid initialize/verify or free
+  rejoin. **Revoked members stay blocked** (409 `MEMBER_REVOKED`) —
+  rejoin after revoke is a manager/support decision, not self-serve.
+  Join duplicate responses never contain a token.
+- **Recover pass:** `POST /organizations/:id/recover-pass`
+  `{reference, email}` (rate limited) returns the verify-shaped
+  `{member, issuedCard, organization, amountPaid}` only when the
+  reference matches a successful/partially-refunded ledger row
+  and/or the member's `paystack_reference`, the email matches, and
+  the pass is active. A successful ledger row with no member row
+  (crash after payment) mints the pass from checkout metadata.
+  Refunded/disputed/expired/revoked return no token.
+- **Bulk import** responses contain roster DTOs only — verification
+  tokens are never returned to the manager. Residual: imported
+  members still need a member-side activation path to receive their
+  pass; do not re-expose tokens to solve it.
+- **Scanner verify** (manager-authenticated, org-bound) now includes
+  `photoUri` + `customFieldsData` for visual ID. Still no token,
+  payment reference, or member email.
+- **Photos:** `data:image/jpeg|png;base64` URIs up to 450,000 chars
+  accepted (client sends 512px JPEG ~400k); other `data:` types and
+  oversize/invalid photos are 400, never silently dropped. Data-URI
+  photos are stored in the ledger metadata/member row, **not** in
+  Paystack metadata (size limits); webhook/recover grants read them
+  from the ledger.
+- **Pro renewal:** explicit update-or-insert by case-insensitive
+  email; the old bare upsert missed the `lower(email)` expression
+  unique index and wedged every renewal.
+- **Dashboard:** manager DTOs carry `balance` (= net), `grossRevenue`,
+  `netBalance`, active-only member counts counted live on the org
+  list and roster endpoints, and `inviteExpiresAt`. Public DTO also
+  carries `inviteExpiresAt` (expiry only, never the code) and
+  `currency`.
+- **QR/token:** qr-token minting keeps the per-IP limit and adds a
+  per-member limit (30/15 min). `POST /organizations/:id/rotate-token`
+  `{memberId?, verificationToken}` (rate limited, CAS) issues a fresh
+  token and kills the old one immediately; already-minted signed QRs
+  live out their ≤60s expiry.
+
+### Re-audit residuals
+
+- Dispute freeze is enforced at scanner verify and recover-pass;
+  the member's own app still displays the pass until resolution.
+- Paystack dispute payload shapes vary; if a dispute event carries
+  no transaction reference the handler acks and changes nothing —
+  check Paystack's dispute webhook payload in the smoke test.
+- Legacy payments with no ledger row get one created by the first
+  refund/dispute event (credited fee estimated at 3%); if the
+  payments table itself is absent the webhook 500s until the
+  migration lands, by design.
+- Bulk-imported expired emails create a fresh active row alongside
+  the expired one (roster shows both); paid/free renewal reuses the
+  expired row.
+- Rate limits and the per-member QR mint map are in-memory/per
+  instance, as before.
