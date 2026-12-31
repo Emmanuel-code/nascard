@@ -150,7 +150,10 @@ export default function EditCardScreen() {
             value={form.idNumber}
             onChangeText={(v) => {
               const cleaned = v.toUpperCase().replace(/[^A-Z0-9-]/g, '');
-              if (cleaned.startsWith('GHA') || /^[0-9]/.test(cleaned)) {
+              // Only format as a Ghana Card number when the user literally typed
+              // GHA + at most 10 digits. Never invent a GHA- prefix for plain
+              // numbers, and never truncate longer input.
+              if (/^GHA-?\d{0,10}$/.test(cleaned)) {
                 const raw = cleaned.replace(/-/g, '');
                 const prefix = 'GHA';
                 const digits = raw.startsWith('GHA') ? raw.slice(3) : raw;
