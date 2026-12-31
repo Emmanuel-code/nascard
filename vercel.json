@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "pnpm --filter @workspace/api-server run typecheck",
+  "buildCommand": "pnpm run typecheck:libs && pnpm --filter @workspace/api-server run typecheck",
   "framework": null,
   "functions": {
     "api/index.ts": {
