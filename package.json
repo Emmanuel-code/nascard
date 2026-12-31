@@ -4,7 +4,8 @@
   "license": "MIT",
   "scripts": {
     "preinstall": "node scripts/preinstall.cjs",
-    "build": "pnpm run typecheck && pnpm -r --filter \"!@workspace/mockup-sandbox\" --if-present run build",
+    "build": "pnpm --filter @workspace/api-server run typecheck && pnpm --filter @workspace/api-server run build",
+    "build:all": "pnpm run typecheck && pnpm -r --filter \"!@workspace/mockup-sandbox\" --if-present run build",
     "typecheck:libs": "tsc --build",
     "typecheck": "pnpm run typecheck:libs && pnpm -r --filter \"./artifacts/**\" --filter \"./scripts\" --filter \"!@workspace/mockup-sandbox\" --if-present run typecheck"
   },
