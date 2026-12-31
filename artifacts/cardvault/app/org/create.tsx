@@ -414,7 +414,7 @@ export default function CreateOrgScreen() {
         let checkoutData: any = null;
         let checkoutError = '';
         try {
-          const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+          const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app').replace(/\/+$/, '');
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 60000);
           try {
