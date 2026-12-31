@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "pnpm run typecheck:libs && pnpm --filter @workspace/api-server run typecheck && pnpm --filter @workspace/api-server run build",
+  "buildCommand": "pnpm run typecheck:libs && pnpm --filter @workspace/api-server run typecheck",
   "framework": null,
   "functions": {
     "api/index.ts": {
@@ -9,6 +9,7 @@
     }
   },
   "installCommand": "pnpm install --no-frozen-lockfile",
+  "outputDirectory": "public",
   "rewrites": [
     {
       "destination": "/api",
