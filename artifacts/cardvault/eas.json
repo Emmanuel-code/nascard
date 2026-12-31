@@ -12,6 +12,7 @@
       },
       "env": {
         "CI": "false",
+        "EXPO_PUBLIC_DOMAIN": "https://nascard-api.vercel.app",
         "NPM_CONFIG_FROZEN_LOCKFILE": "false",
         "PNPM_CONFIG_FROZEN_LOCKFILE": "false"
       }
@@ -23,6 +24,7 @@
       },
       "env": {
         "CI": "false",
+        "EXPO_PUBLIC_DOMAIN": "https://nascard-api.vercel.app",
         "NPM_CONFIG_FROZEN_LOCKFILE": "false",
         "PNPM_CONFIG_FROZEN_LOCKFILE": "false"
       }
@@ -35,6 +37,7 @@
       },
       "env": {
         "CI": "false",
+        "EXPO_PUBLIC_DOMAIN": "https://nascard-api.vercel.app",
         "NPM_CONFIG_FROZEN_LOCKFILE": "false",
         "PNPM_CONFIG_FROZEN_LOCKFILE": "false"
       }
