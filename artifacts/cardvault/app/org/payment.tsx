@@ -91,7 +91,7 @@ export default function PaymentScreen() {
   // the user sees the Paystack WebView, we give the server its 50-second
   // cold-start buffer before they finish paying and tap "Verify Now".
   React.useEffect(() => {
-    const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
+    const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app';
     const controller = new AbortController();
     fetch(`${apiBase}/healthz`, { signal: controller.signal })
       .then(() => console.log('✅ [RENDER WARM-UP]: Server is awake and ready.'))
@@ -181,7 +181,7 @@ export default function PaymentScreen() {
         if (!reference) return;
 
         console.log('🔄 [PAYSTACK AUTO-POLL]: Checking payment status on server for ref:', reference);
-        const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
+        const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app';
         try {
           if (orgId === 'pro_pass') {
             const res = await fetch(`${apiBase}/api/paystack/verify-subscription`, {
@@ -309,7 +309,7 @@ export default function PaymentScreen() {
     if (isVerifying && retryCount === 0) return;
     setIsVerifying(true);
     setError('');
-    const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
+    const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app';
 
     // Helper: check if we should auto-retry based on Paystack status
     const shouldRetry = (status?: string) =>
