@@ -1085,7 +1085,7 @@ export default function AddCardScreen() {
             {[
               { label: 'Card Name / Title *', key: 'title', placeholder: 'e.g. Ghana National ID, Health Card', caps: 'words' as const },
               { label: 'Name on Card', key: 'nameOnCard', placeholder: 'e.g. John Doe', caps: 'words' as const },
-              { label: 'ID / Membership Number', key: 'idNumber', placeholder: 'e.g. GHA-12345678-9', caps: 'characters' as const },
+              { label: 'ID / Membership Number', key: 'idNumber', placeholder: 'e.g. STU-2026-001', caps: 'characters' as const },
               { label: 'Expiry Date', key: 'expiryDate', placeholder: 'e.g. 2028-12-31', caps: 'none' as const },
               { label: 'Notes', key: 'notes', placeholder: 'Additional notes or pin...', caps: 'sentences' as const },
             ].map((field) => {
