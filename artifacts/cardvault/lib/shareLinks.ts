@@ -19,7 +19,7 @@
 // Same API base source as contexts/OrgContext.tsx: EXPO_PUBLIC_DOMAIN may
 // override for local development; production default is the Render API, and
 // the path always ends in /api. Keep these two derivations in sync.
-const RAW_API_BASE = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(
+const RAW_API_BASE = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app').replace(
   /\/+$/,
   '',
 );
