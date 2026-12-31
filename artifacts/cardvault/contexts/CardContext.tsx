@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { Card, ProfileType } from '@/types/card';
+import { migrateCardImages, persistCardImages } from '@/lib/cardImages';
 import { getDaysUntilExpiry } from '@/types/card';
 import {
   VAULT_CARDS_KEY,
@@ -346,6 +347,15 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
           loadedCards = filtered;
         }
 
+        // Older builds stored temporary picker-cache image URIs, which
+        // Android can clear. Copy surviving card photos into permanent
+        // app storage once, then re-save the vault with the new URIs.
+        const imageMigration = await migrateCardImages(loadedCards).catch(() => null);
+        if (imageMigration?.changed) {
+          loadedCards = imageMigration.cards;
+          needsWrite = true;
+        }
+
         if (needsWrite) {
           await writeCards(loadedCards);
         }
@@ -406,12 +416,14 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
     async (data: any): Promise<Card> => {
       const now = new Date().toISOString();
       const cardId = data.id || generateId();
-      const card: Card = {
+      // Copy scanned/picked photos into permanent app storage before
+      // saving — picker cache URIs do not survive cache clears/restarts.
+      const card: Card = await persistCardImages({
         ...data,
         id: cardId,
         createdAt: data.createdAt || now,
         updatedAt: data.updatedAt || now,
-      };
+      });
       const current = cardsRef.current;
       const updated = [...current.filter((c) => c.id !== cardId), card];
       // Only a genuinely new card can breach the limit; edits/re-issues of
@@ -427,12 +439,18 @@ export function CardProvider({ children }: { children: React.ReactNode }) {
 
   const updateCard = useCallback(
     async (id: string, updates: Partial<Card>) => {
-      const updated = cards.map((c) =>
-        c.id === id ? { ...c, ...updates, updatedAt: new Date().toISOString() } : c,
-      );
+      const existing = cardsRef.current.find((c) => c.id === id);
+      const merged: Card | null = existing
+        ? await persistCardImages({
+            ...existing,
+            ...updates,
+            updatedAt: new Date().toISOString(),
+          })
+        : null;
+      const updated = cardsRef.current.map((c) => (c.id === id && merged ? merged : c));
       await persist(updated);
     },
-    [cards, persist],
+    [persist],
   );
 
   const deleteCard = useCallback(

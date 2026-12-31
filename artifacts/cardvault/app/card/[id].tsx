@@ -284,6 +284,11 @@ export default function CardDetailScreen() {
   const [barcodeModalVisible, setBarcodeModalVisible] = useState(false);
   const [securityQrVisible, setSecurityQrVisible] = useState(false);
   const [fullImageModalVisible, setFullImageModalVisible] = useState(false);
+  const [walletModalVisible, setWalletModalVisible] = useState(false);
+  const [nfcModalVisible, setNfcModalVisible] = useState(false);
+  const [kycModalVisible, setKycModalVisible] = useState(false);
+  const [kycCopiedLabel, setKycCopiedLabel] = useState<string | null>(null);
+  const [kycExportBusy, setKycExportBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [shareHours, setShareHours] = useState(24);
   const [shareBusy, setShareBusy] = useState(false);
@@ -489,6 +494,164 @@ export default function CardDetailScreen() {
     } catch (e) {
       console.warn('Export slip failed:', e);
     }
+  };
+
+
+  // ---- Quick utility actions: Wallet / NFC Beam / KYC Form ----
+  // Restored look (Emmanuel's call, 31 Dec). Honesty guardrails: there is
+  // no Google Wallet / Apple Wallet pass backend and no NFC host-card
+  // emulation in this build, so those buttons never claim a pass was
+  // added or a tap succeeded — they export/share the real pass details
+  // and fall back to the working QR presentment instead. The static
+  // verificationToken is never exported or shown as plain text.
+
+  const copyTextValue = async (label: string, value: string) => {
+    try {
+      if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(value);
+      } else {
+        const Clipboard = await import('expo-clipboard');
+        await Clipboard.setStringAsync(value);
+      }
+      setKycCopiedLabel(label);
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setTimeout(() => setKycCopiedLabel(null), 2500);
+    } catch {
+      showCustomAlert('Copy Failed', 'Could not copy that value. Long-press the text to copy it manually.', [{ text: 'OK' }], { type: 'error', icon: 'alert-circle' });
+    }
+  };
+
+  const shareImageFile = async (uri: string | null | undefined, sideLabel: string) => {
+    if (!uri) {
+      showCustomAlert('No Photo', `This card has no ${sideLabel.toLowerCase()} photo to export. Add one from Edit Card first.`, [{ text: 'OK' }], { type: 'error', icon: 'image-outline' });
+      return;
+    }
+    if (!uri.startsWith('file://') && !uri.startsWith('content://')) {
+      showCustomAlert('Photo Not Exportable', 'This photo is not stored as a file on this device, so it cannot be shared as an image.', [{ text: 'OK' }], { type: 'error', icon: 'image-outline' });
+      return;
+    }
+    const Sharing = await import('expo-sharing');
+    if (!(await Sharing.isAvailableAsync())) {
+      showCustomAlert('Sharing Unavailable', 'Image sharing is not available on this device.', [{ text: 'OK' }], { type: 'error', icon: 'share-outline' });
+      return;
+    }
+    const ext = uri.split('?')[0].split('.').pop()?.toLowerCase();
+    const mimeType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    await Sharing.shareAsync(uri, {
+      mimeType,
+      dialogTitle: `${card.title} — ${sideLabel}`,
+      UTI: mimeType === 'image/png' ? 'public.png' : 'public.jpeg',
+    });
+  };
+
+  const escapeHtml = (value: string) =>
+    value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const imageToDataUri = async (uri: string): Promise<string | null> => {
+    try {
+      let FS: any;
+      try {
+        FS = await import('expo-file-system/legacy');
+      } catch {
+        FS = await import('expo-file-system');
+      }
+      const base64 = await FS.readAsStringAsync(uri, {
+        encoding: FS.EncodingType?.Base64 ?? 'base64',
+      });
+      const ext = uri.split('?')[0].split('.').pop()?.toLowerCase();
+      const mimeType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      return `data:${mimeType};base64,${base64}`;
+    } catch {
+      return null;
+    }
+  };
+
+  // Both sides on one printable/shareable form sheet (HTML file with the
+  // real front/back photos embedded). No verification token, ever.
+  const handleKycExportBothSides = async () => {
+    if (kycExportBusy) return;
+    if (!card.frontImageUri || !card.backImageUri) {
+      showCustomAlert('Both Sides Needed', 'Add both a front and a back photo from Edit Card before exporting the form sheet.', [{ text: 'OK' }], { type: 'error', icon: 'images-outline' });
+      return;
+    }
+    setKycExportBusy(true);
+    try {
+      const [frontData, backData] = await Promise.all([
+        imageToDataUri(card.frontImageUri),
+        imageToDataUri(card.backImageUri),
+      ]);
+      if (!frontData || !backData) {
+        throw new Error('One of the card photos could not be read from this device. Nothing was exported.');
+      }
+      const rows = [
+        ['Card', card.title],
+        card.nameOnCard ? ['Name on card', card.nameOnCard] : null,
+        card.idNumber ? ['ID number', card.idNumber] : null,
+        card.expiryDate ? ['Expiry', card.expiryDate] : null,
+        ['Category', CARD_TYPE_LABELS[card.cardType] || card.cardType],
+      ].filter(Boolean) as [string, string][];
+      const html = [
+        '<!DOCTYPE html><html><head><meta charset="utf-8">',
+        `<title>${escapeHtml(card.title)} — KYC Form Sheet</title>`,
+        '<style>body{font-family:Arial,sans-serif;margin:24px;color:#111}h1{font-size:20px}h2{font-size:13px;letter-spacing:1px;color:#555}img{width:100%;max-width:640px;border:1px solid #ccc;border-radius:12px}table{border-collapse:collapse;margin:16px 0}td{padding:6px 16px 6px 0;font-size:15px}td:first-child{color:#555}</style>',
+        '</head><body>',
+        `<h1>${escapeHtml(card.title)} — KYC &amp; Form Autofill</h1>`,
+        '<table>',
+        ...rows.map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td><strong>${escapeHtml(v)}</strong></td></tr>`),
+        '</table>',
+        '<h2>FRONT SIDE</h2>',
+        `<img src="${frontData}" alt="Front of card">`,
+        '<h2>BACK SIDE</h2>',
+        `<img src="${backData}" alt="Back of card">`,
+        `<p style="color:#777;font-size:12px">Exported from nascard on ${escapeHtml(new Date().toLocaleString())}. Digital copy for form filling — carry the original card where required.</p>`,
+        '</body></html>',
+      ].join('\n');
+
+      let FS: any;
+      try {
+        FS = await import('expo-file-system/legacy');
+      } catch {
+        FS = await import('expo-file-system');
+      }
+      const baseDir = FS.cacheDirectory ?? FS.documentDirectory;
+      if (!baseDir) throw new Error('No writable storage is available for the form sheet.');
+      const fileUri = `${baseDir}nascard-kyc-${card.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.html`;
+      await FS.writeAsStringAsync(fileUri, html);
+
+      const Sharing = await import('expo-sharing');
+      if (!(await Sharing.isAvailableAsync())) {
+        throw new Error('Sharing is not available on this device. Nothing was exported.');
+      }
+      await Sharing.shareAsync(fileUri, {
+        mimeType: 'text/html',
+        dialogTitle: `${card.title} — KYC Form Sheet`,
+        UTI: 'public.html',
+      });
+    } catch (e: any) {
+      showCustomAlert('Export Failed', e?.message || 'The form sheet could not be created. Nothing was exported.', [{ text: 'OK' }], { type: 'error', icon: 'alert-circle' });
+    } finally {
+      setKycExportBusy(false);
+    }
+  };
+
+  const handleWalletExport = (walletName: string) => {
+    // No wallet-pass backend exists yet — say so plainly and offer the
+    // closest real thing: sharing the pass details. Never fake success.
+    showCustomAlert(
+      `${walletName} Not Available Yet`,
+      `nascard cannot add a pass to ${walletName} yet. You can share this card's pass details instead, or show its QR/barcode from this screen.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Share Pass Details',
+          onPress: () => {
+            setWalletModalVisible(false);
+            handleExportSlip();
+          },
+        },
+      ],
+      { type: 'info', icon: 'wallet-outline' },
+    );
   };
 
   return (
@@ -722,50 +885,65 @@ export default function CardDetailScreen() {
           </TouchableOpacity>
         </View>
 
-        {/* Quick Utility Actions: Digital Wallet Pass, NFC Beam & Print Slip */}
+        {/* Quick Utility Actions: Wallet | NFC Beam | Print Slip | KYC Form */}
         <View style={styles.quickUtilityRow}>
-          {/* Wallet export and NFC presentment are not built yet —
-              honest disabled states, never a fake success. */}
           <TouchableOpacity
-            disabled
-            accessibilityLabel="Add to Wallet, not available yet"
+            onPress={async () => {
+              await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              setWalletModalVisible(true);
+            }}
+            accessibilityLabel="Digital Wallet Pass"
             accessibilityRole="button"
-            accessibilityState={{ disabled: true }}
-            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border, opacity: 0.5 }]}
+            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
+            activeOpacity={0.8}
           >
-            <Ionicons name="wallet-outline" size={16} color={colors.mutedForeground} />
-            <Text style={[styles.utilityBtnText, { color: colors.mutedForeground }]}>Wallet</Text>
+            <Ionicons name="wallet-outline" size={16} color="#F59E0B" />
+            <Text style={[styles.utilityBtnText, { color: colors.foreground }]}>Wallet</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            disabled
-            accessibilityLabel="NFC Beam, not available yet"
+            onPress={async () => {
+              await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              setNfcModalVisible(true);
+            }}
+            accessibilityLabel="NFC Beam"
             accessibilityRole="button"
-            accessibilityState={{ disabled: true }}
-            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border, opacity: 0.5 }]}
+            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
+            activeOpacity={0.8}
           >
-            <Ionicons name="radio-outline" size={16} color={colors.mutedForeground} />
-            <Text style={[styles.utilityBtnText, { color: colors.mutedForeground }]}>NFC Beam</Text>
+            <Ionicons name="radio-outline" size={16} color="#38BDF8" />
+            <Text style={[styles.utilityBtnText, { color: colors.foreground }]}>NFC Beam</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
             onPress={handleExportSlip}
+            accessibilityLabel="Print Slip"
+            accessibilityRole="button"
             style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
             activeOpacity={0.8}
           >
             <Ionicons name="print-outline" size={16} color="#EC4899" />
             <Text style={[styles.utilityBtnText, { color: colors.foreground }]}>Print Slip</Text>
           </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={async () => {
+              await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              setKycModalVisible(true);
+            }}
+            accessibilityLabel="KYC Form"
+            accessibilityRole="button"
+            style={[styles.utilityBtn, { backgroundColor: colors.card, borderColor: colors.border }]}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="document-text-outline" size={16} color="#10B981" />
+            <Text style={[styles.utilityBtnText, { color: colors.foreground }]}>KYC Form</Text>
+          </TouchableOpacity>
         </View>
 
-        <Text style={[styles.verifyHint, { color: colors.mutedForeground }]}>
-          {isOrgPass
-            ? 'Show the live signed QR code to guards · It expires in 60 seconds and refreshes automatically · Screenshots will not work'
-            : 'Apple/Google Wallet export and NFC presentment are not available yet.'}
-        </Text>
         {isOrgPass ? (
           <Text style={[styles.verifyHint, { color: colors.mutedForeground }]}>
-            Apple/Google Wallet export and NFC presentment are not available yet.
+            Show the live signed QR code to guards · It expires in 60 seconds and refreshes automatically · Screenshots will not work
           </Text>
         ) : null}
       </ScrollView>
@@ -960,6 +1138,230 @@ export default function CardDetailScreen() {
 
           <TouchableOpacity onPress={() => setShareModalVisible(false)} style={styles.dismissBtn}>
             <Text style={[styles.dismissText, { color: colors.mutedForeground }]}>Dismiss</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
+
+      {/* Digital Wallet Pass modal */}
+      <Modal
+        visible={walletModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setWalletModalVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setWalletModalVisible(false)}
+        />
+        <View style={[styles.modalSheet, { backgroundColor: colors.card, paddingBottom: bottomPad + 24 }]}>
+          <View style={[styles.modalHandle, { backgroundColor: colors.border }]} />
+          <Ionicons name="wallet-outline" size={36} color="#F59E0B" />
+          <Text style={[styles.modalTitle, { color: colors.foreground }]}>Digital Wallet Pass</Text>
+          <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+            Add {card.title} to your phone wallet for quick access at the gate.
+          </Text>
+          <TouchableOpacity
+            onPress={() => handleWalletExport('Google Wallet')}
+            accessibilityLabel="Add to Google Wallet"
+            accessibilityRole="button"
+            style={[styles.copyBtn, { backgroundColor: '#F59E0B' }]}
+            activeOpacity={0.85}
+          >
+            <Ionicons name="logo-google" size={18} color="#111827" />
+            <Text style={[styles.copyBtnText, { color: '#111827' }]}>Add to Google Wallet</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => handleWalletExport('Apple Wallet')}
+            accessibilityLabel="Add to Apple Wallet"
+            accessibilityRole="button"
+            style={[styles.copyBtn, { backgroundColor: '#F59E0B' }]}
+            activeOpacity={0.85}
+          >
+            <Ionicons name="logo-apple" size={18} color="#111827" />
+            <Text style={[styles.copyBtnText, { color: '#111827' }]}>Add to Apple Wallet</Text>
+          </TouchableOpacity>
+          <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+            Direct wallet passes are not available yet — tapping a wallet button shares your
+            pass details instead. Nothing is added to a wallet until that ships.
+          </Text>
+          <TouchableOpacity onPress={() => setWalletModalVisible(false)} style={styles.dismissBtn}>
+            <Text style={[styles.dismissText, { color: colors.mutedForeground }]}>Close</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
+
+      {/* NFC Tap-to-Present modal */}
+      <Modal
+        visible={nfcModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setNfcModalVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setNfcModalVisible(false)}
+        />
+        <View style={[styles.modalSheet, { backgroundColor: colors.card, paddingBottom: bottomPad + 24 }]}>
+          <View style={[styles.modalHandle, { backgroundColor: colors.border }]} />
+          <View style={{ width: 84, height: 84, borderRadius: 42, borderWidth: 2, borderColor: '#38BDF8', alignItems: 'center', justifyContent: 'center', backgroundColor: '#38BDF822' }}>
+            <Ionicons name="radio-outline" size={40} color="#38BDF8" />
+          </View>
+          <Text style={[styles.modalTitle, { color: colors.foreground }]}>NFC Tap-to-Present</Text>
+          <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+            Hold your phone near the reader to present {card.title}.
+          </Text>
+          <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+            NFC presentment is not available in this build, so no beacon is broadcasting.
+            The working way to present this card is its QR/barcode — show that instead.
+          </Text>
+          <TouchableOpacity
+            disabled={!isOrgPass && !(card.barcodeValue && !barcodeIsSecret)}
+            onPress={() => {
+              setNfcModalVisible(false);
+              if (isOrgPass) setSecurityQrVisible(true);
+              else setBarcodeModalVisible(true);
+            }}
+            accessibilityLabel="Show QR code instead"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: !isOrgPass && !(card.barcodeValue && !barcodeIsSecret) }}
+            style={[styles.copyBtn, { backgroundColor: colors.primary, opacity: !isOrgPass && !(card.barcodeValue && !barcodeIsSecret) ? 0.5 : 1 }]}
+            activeOpacity={0.85}
+          >
+            <Ionicons name="qr-code-outline" size={18} color={colors.primaryForeground} />
+            <Text style={[styles.copyBtnText, { color: colors.primaryForeground }]}>Show QR Instead</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => setNfcModalVisible(false)} style={styles.dismissBtn}>
+            <Text style={[styles.dismissText, { color: colors.expired }]}>Cancel Beacon</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
+
+      {/* KYC & Form Autofill sheet */}
+      <Modal
+        visible={kycModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setKycModalVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setKycModalVisible(false)}
+        />
+        <View style={[styles.modalSheet, { backgroundColor: colors.card, paddingBottom: bottomPad + 24 }]}>
+          <View style={[styles.modalHandle, { backgroundColor: colors.border }]} />
+          <Text style={[styles.modalTitle, { color: colors.foreground }]}>KYC &amp; FORM AUTOFILL</Text>
+          <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+            Export for Online Verification
+          </Text>
+
+          <View style={{ flexDirection: 'row', gap: 12, width: '100%' }}>
+            {([
+              { label: 'FRONT SIDE', uri: card.frontImageUri, empty: 'No Front Photo' },
+              { label: 'BACK SIDE', uri: card.backImageUri, empty: 'No Back Photo' },
+            ] as const).map((side) => (
+              <View key={side.label} style={{ flex: 1, gap: 6 }}>
+                <Text style={{ fontSize: 11, fontFamily: 'Inter_600SemiBold', letterSpacing: 0.8, color: colors.mutedForeground, textAlign: 'center' }}>
+                  {side.label}
+                </Text>
+                {side.uri ? (
+                  <View style={{ aspectRatio: 1.585, borderRadius: 12, overflow: 'hidden', borderWidth: 1, borderColor: colors.border, backgroundColor: '#0A0A0A' }}>
+                    <Image source={{ uri: side.uri }} style={{ width: '100%', height: '100%' }} contentFit="cover" />
+                  </View>
+                ) : (
+                  <View style={{ aspectRatio: 1.585, borderRadius: 12, borderWidth: 1, borderStyle: 'dashed', borderColor: colors.border, alignItems: 'center', justifyContent: 'center', gap: 6, padding: 8 }}>
+                    <Ionicons name="image-outline" size={22} color={colors.mutedForeground} />
+                    <Text style={{ fontSize: 12, fontFamily: 'Inter_500Medium', color: colors.mutedForeground, textAlign: 'center' }}>
+                      {side.empty}
+                    </Text>
+                  </View>
+                )}
+              </View>
+            ))}
+          </View>
+
+          {([
+            card.idNumber ? { label: 'ID Number', value: card.idNumber } : null,
+            card.nameOnCard ? { label: 'Name on Card', value: card.nameOnCard } : null,
+            card.expiryDate ? { label: 'Expiry', value: card.expiryDate } : null,
+            { label: 'Card Title', value: card.title },
+          ].filter(Boolean) as { label: string; value: string }[]).map((row) => (
+            <TouchableOpacity
+              key={row.label}
+              onPress={() => copyTextValue(row.label, row.value)}
+              accessibilityLabel={`Copy ${row.label}`}
+              accessibilityRole="button"
+              style={{ width: '100%', flexDirection: 'row', alignItems: 'center', gap: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.background, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10 }}
+              activeOpacity={0.8}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 11, fontFamily: 'Inter_500Medium', textTransform: 'uppercase', letterSpacing: 0.6, color: colors.mutedForeground }}>
+                  {row.label}
+                </Text>
+                <Text style={{ fontSize: 15, fontFamily: 'Inter_600SemiBold', color: colors.foreground }} numberOfLines={1}>
+                  {row.value}
+                </Text>
+              </View>
+              <Ionicons
+                name={kycCopiedLabel === row.label ? 'checkmark-circle' : 'copy-outline'}
+                size={18}
+                color={kycCopiedLabel === row.label ? colors.verified : colors.mutedForeground}
+              />
+              <Text style={{ fontSize: 12, fontFamily: 'Inter_500Medium', color: colors.mutedForeground }}>
+                {kycCopiedLabel === row.label ? 'Copied' : 'Tap to copy'}
+              </Text>
+            </TouchableOpacity>
+          ))}
+
+          <TouchableOpacity
+            disabled={kycExportBusy || !card.frontImageUri || !card.backImageUri}
+            onPress={handleKycExportBothSides}
+            accessibilityLabel="Export both sides to form sheet"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: kycExportBusy || !card.frontImageUri || !card.backImageUri }}
+            style={[styles.copyBtn, { backgroundColor: '#10B981', opacity: kycExportBusy || !card.frontImageUri || !card.backImageUri ? 0.5 : 1 }]}
+            activeOpacity={0.85}
+          >
+            <Ionicons name="document-text-outline" size={18} color="#fff" />
+            <Text style={[styles.copyBtnText, { color: '#fff' }]}>
+              {kycExportBusy ? 'Preparing…' : 'Export Both Sides to Form Sheet'}
+            </Text>
+          </TouchableOpacity>
+
+          <View style={{ flexDirection: 'row', gap: 10, width: '100%' }}>
+            <TouchableOpacity
+              disabled={!card.frontImageUri}
+              onPress={() => shareImageFile(card.frontImageUri, 'Front Side')}
+              accessibilityLabel="Export front side only"
+              accessibilityRole="button"
+              accessibilityState={{ disabled: !card.frontImageUri }}
+              style={[styles.copyBtn, { flex: 1, width: undefined, backgroundColor: colors.background, borderWidth: 1, borderColor: colors.border, opacity: card.frontImageUri ? 1 : 0.5 }]}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="share-outline" size={16} color={colors.foreground} />
+              <Text style={[styles.copyBtnText, { color: colors.foreground, fontSize: 14 }]}>Front Only</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              disabled={!card.backImageUri}
+              onPress={() => shareImageFile(card.backImageUri, 'Back Side')}
+              accessibilityLabel="Export back side only"
+              accessibilityRole="button"
+              accessibilityState={{ disabled: !card.backImageUri }}
+              style={[styles.copyBtn, { flex: 1, width: undefined, backgroundColor: colors.background, borderWidth: 1, borderColor: colors.border, opacity: card.backImageUri ? 1 : 0.5 }]}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="share-outline" size={16} color={colors.foreground} />
+              <Text style={[styles.copyBtnText, { color: colors.foreground, fontSize: 14 }]}>Back Only</Text>
+            </TouchableOpacity>
+          </View>
+
+          <Text style={[styles.modalSub, { color: colors.mutedForeground }]}>
+            Only share these images with services you trust — they show your full card.
+          </Text>
+          <TouchableOpacity onPress={() => setKycModalVisible(false)} style={styles.dismissBtn}>
+            <Text style={[styles.dismissText, { color: colors.mutedForeground }]}>Close</Text>
           </TouchableOpacity>
         </View>
       </Modal>
@@ -1172,20 +1574,20 @@ const styles = StyleSheet.create({
   },
   quickUtilityRow: {
     flexDirection: 'row',
-    gap: 12,
+    gap: 8,
   },
   utilityBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
+    gap: 5,
     height: 44,
     borderRadius: 14,
     borderWidth: 1,
   },
   utilityBtnText: {
-    fontSize: 13,
+    fontSize: 12,
     fontFamily: 'Inter_600SemiBold',
   },
   verifyHint: { fontSize: 12, fontFamily: 'Inter_400Regular', textAlign: 'center' },
