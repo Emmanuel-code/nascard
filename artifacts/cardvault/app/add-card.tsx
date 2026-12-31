@@ -780,7 +780,7 @@ export default function AddCardScreen() {
               {ocrStatus === 'done' && (
                 <View style={[styles.ocrBanner, { backgroundColor: '#00C896EE' }]}>
                   <Ionicons name="checkmark-circle" size={16} color="#fff" />
-                  <Text style={styles.ocrBannerText}>Details auto-filled!</Text>
+                  <Text style={styles.ocrBannerText}>Scan read — check each field below</Text>
                 </View>
               )}
               {ocrStatus === 'failed' && (
@@ -1034,7 +1034,7 @@ export default function AddCardScreen() {
               <View style={[styles.ocrSuccessBanner, { backgroundColor: '#00C896' + '18', borderColor: '#00C896' + '44' }]}>
                 <Ionicons name="sparkles" size={15} color="#00C896" />
                 <Text style={[styles.ocrSuccessText, { color: '#00C896' }]}>
-                  Auto-filled from scan — review and edit if needed
+                  Filled from scan — fields can be mixed up, so check each one against your card before saving
                 </Text>
               </View>
             ) : (
