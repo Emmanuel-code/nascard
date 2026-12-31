@@ -117,7 +117,7 @@ export function ProPaywall({ visible, onClose }: Props) {
       const userEmail = validEmail();
       if (!userEmail) return;
 
-      const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
+      const apiBase = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app';
 
       const resp = await fetch(`${apiBase}/api/paystack/pro-checkout`, {
         method: 'POST',
