@@ -550,7 +550,7 @@ export default function ProfileScreen() {
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
 
     const playStoreUrl = 'https://play.google.com/store/apps/details?id=com.nascard.app';
-    const webUrl = 'https://nascard-api.onrender.com';
+    const webUrl = 'https://nascard-api.vercel.app';
 
     // Tailor message based on platform
     const shareMessage = Platform.select({
@@ -662,7 +662,7 @@ export default function ProfileScreen() {
     style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
     accessibilityLabel="Open privacy policy"
     accessibilityRole="link"
-    onPress={() => Linking.openURL('https://nascard-api.onrender.com/privacy-policy')}
+    onPress={() => Linking.openURL('https://nascard-api.vercel.app/privacy-policy')}
     activeOpacity={0.7}
   >
     <Ionicons name="shield-checkmark-outline" size={20} color={colors.mutedForeground} />
@@ -678,7 +678,7 @@ export default function ProfileScreen() {
     style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
     accessibilityLabel="Open terms of service"
     accessibilityRole="link"
-    onPress={() => Linking.openURL('https://nascard-api.onrender.com/terms-of-service')}
+    onPress={() => Linking.openURL('https://nascard-api.vercel.app/terms-of-service')}
     activeOpacity={0.7}
   >
     <Ionicons name="document-text-outline" size={20} color={colors.mutedForeground} />
