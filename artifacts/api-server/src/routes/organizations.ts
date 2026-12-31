@@ -2914,7 +2914,15 @@ router.post("/paystack/pro-checkout", checkoutRateLimit, async (req: Request, re
 // grants Pro/tier/membership; granting happens in the verify endpoints
 // and the signed webhook. No inline script (CSP) and no fake success.
 router.get("/paystack/callback", async (req: Request, res: Response) => {
-  const reference = cappedString(req.query["reference"] || req.query["trxref"], 200);
+  // Paystack appends ?trxref=...&reference=... to the callback_url, which
+  // already carries ?reference=... — Express then parses reference as an
+  // array. Take the first string value, or every real callback reads as
+  // "not confirmed" even after a successful charge (seen 2026-12-31).
+  const rawReference = req.query["reference"] ?? req.query["trxref"];
+  const reference = cappedString(
+    Array.isArray(rawReference) ? rawReference.find((v) => typeof v === "string") : rawReference,
+    200,
+  );
 
   let confirmed = false;
   if (reference && paystackConfigured()) {
