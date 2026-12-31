@@ -26,7 +26,9 @@ async function initWhopClient(): Promise<Whop> {
     throw new Error(`Failed to fetch Whop credentials: ${resp.status} ${resp.statusText}`);
   }
 
-  const data = await resp.json();
+  const data = (await resp.json()) as {
+    items?: Array<{ settings?: { api_key?: string } }>;
+  };
   const settings = data.items?.[0]?.settings;
 
   if (!settings?.api_key) {
