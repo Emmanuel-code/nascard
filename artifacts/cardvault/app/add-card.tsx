@@ -554,7 +554,10 @@ export default function AddCardScreen() {
 
   const handleIdChange = (text: string) => {
     const cleaned = text.toUpperCase().replace(/[^A-Z0-9-]/g, '');
-    if (cleaned.startsWith('GHA') || /^[0-9]/.test(cleaned)) {
+    // Only format as a Ghana Card number when the user literally typed GHA
+    // followed by at most 10 digits. Never invent a GHA- prefix for plain
+    // student/gym/loyalty numbers, and never truncate longer input.
+    if (/^GHA-?\d{0,10}$/.test(cleaned)) {
       const raw = cleaned.replace(/-/g, '');
       const prefix = raw.startsWith('GHA') ? 'GHA' : 'GHA';
       const digits = raw.startsWith('GHA') ? raw.slice(3) : raw;
