@@ -22,7 +22,7 @@ const PRO_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
 // return subscription.expires_at.
 const PRO_NO_EXPIRY_GRACE_MS = PRO_CHECK_TTL_MS;
 
-const API_BASE = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com';
+const API_BASE = process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app';
 
 interface ProContextValue {
   isPro: boolean;
