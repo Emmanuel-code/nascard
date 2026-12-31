@@ -22,8 +22,8 @@ import { useColors } from '@/hooks/useColors';
 const FEATURE_PILLARS = [
   {
     icon: 'shield-checkmark',
-    title: 'PIN / Biometric Lock',
-    sub: 'Lock the app with your PIN or biometrics. Cards are stored on this device.',
+    title: 'PIN / Biometric Lock — Free',
+    sub: 'Included free for everyone. You do not need Pro for the lock; cards are stored on this device.',
   },
   {
     icon: 'cube',
@@ -32,8 +32,8 @@ const FEATURE_PILLARS = [
   },
   {
     icon: 'scan',
-    title: 'On-Device Card Scanning',
-    sub: 'ML Kit text recognition on your phone auto-fills card details. Optional cloud AI is only used with your consent.',
+    title: 'On-Device Card Scanning — Free',
+    sub: 'Included free for everyone. Scanning reads text on your phone; always check the fields before saving. Optional cloud AI is only used with your consent.',
   },
 ];
 
@@ -234,14 +234,14 @@ export function ProPaywall({ visible, onClose }: Props) {
 
           <Text style={[styles.title, { color: colors.foreground }]}>Unlock CardVault Pro</Text>
           <Text style={[styles.subtitle, { color: colors.mutedForeground }]}>
-            Keep unlimited cards in one place, locked with your PIN or biometrics.
+            Free holds 5 cards total. Pro removes that limit — the lock and scanner are already free.
           </Text>
 
           {/* Social Trust Badge */}
           <View style={[styles.trustBadge, { backgroundColor: colors.card, borderColor: colors.border }]}>
             <Ionicons name="shield-checkmark" size={14} color={colors.primary} />
             <Text style={[styles.trustText, { color: colors.foreground }]}>
-              GH₵19/month · On-device scanning · PIN/biometric lock
+              GH₵19/month · Pro = unlimited cards · Lock & scanning free
             </Text>
           </View>
 
