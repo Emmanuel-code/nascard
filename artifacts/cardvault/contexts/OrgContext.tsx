@@ -35,7 +35,7 @@ const MANAGED_ORGS_KEY_LEGACY = '@cardo:managed_orgs';
 // Production API is the default on every platform. EXPO_PUBLIC_DOMAIN may
 // override it for local development; it must never silently fall back to
 // localhost in a shipped build (that made every org call fail offline).
-const RAW_API_BASE = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+const RAW_API_BASE = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app').replace(/\/+$/, '');
 const API_BASE_URL = RAW_API_BASE.endsWith('/api') ? RAW_API_BASE : `${RAW_API_BASE}/api`;
 
 // The API host cold-starts (~50s). Give requests room, then fail honestly
