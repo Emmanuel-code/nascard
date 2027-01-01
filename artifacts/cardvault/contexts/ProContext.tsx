@@ -7,10 +7,10 @@ import { useAuth } from './AuthContext';
  * deck in sync; the server must charge from its own catalog, never trust the
  * client-sent amount):
  *   Pro monthly: GH₵19/month
- *   Pro annual:  GH₵228/year (GH₵19/month billed yearly — no discount claim)
+ *   Pro annual:  GH₵190/year (pay 10 months, get 12 — save GH₵38)
  */
 export const PRO_PRICE_MONTHLY_GHS = 19;
-export const PRO_PRICE_ANNUAL_GHS = 228;
+export const PRO_PRICE_ANNUAL_GHS = 190;
 
 const PRO_KEY = '@nascard:pro_status';
 const PRO_CHECKED_AT_KEY = '@nascard:pro_checked_at';

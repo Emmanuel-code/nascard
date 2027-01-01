@@ -209,7 +209,7 @@ app.use("/api", router);
 // ─── Legal pages ─────────────────────────────────────────────────────────────
 // Copy corrected to match reality: cards are stored on-device, cloud vault
 // backup is currently disabled, the operator is Septnova (unregistered),
-// and Pro pricing matches the server catalog (GH₵19/month, GH₵228/year).
+// and Pro pricing matches the server catalog (GH₵19/month, GH₵190/year).
 const LEGAL_CSS = `
   body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0D1117; color: #E6EDF3; max-width: 720px; margin: 0 auto; padding: 40px 20px; line-height: 1.7; }
   h1 { color: #58A6FF; font-size: 1.8rem; margin-bottom: 6px; }
@@ -277,7 +277,7 @@ app.get("/terms-of-service", (_req, res) => {
   <p>Digital passes issued by organizations (gyms, schools, clubs) can be verified with the QR code on the pass. Passes may be revoked or expire, and verification will reflect that status.</p>
 
   <h2>3. Pro Membership &amp; Payments</h2>
-  <p>Pro membership is a one-time Paystack payment of GH&#8373;19 for 30 days, or GH&#8373;228 for 365 days, from activation. Pro does <strong>not</strong> auto-renew and no further charge is made when it expires; you may buy again if you wish. There is nothing to cancel.</p>
+  <p>Pro membership is a one-time Paystack payment of GH&#8373;19 for 30 days, or GH&#8373;190 for 365 days, from activation. Pro does <strong>not</strong> auto-renew and no further charge is made when it expires; you may buy again if you wish. There is nothing to cancel.</p>
 
   <h2>4. Organization Dues &amp; Platform Fee</h2>
   <p>Organizations may set member dues (free, or at least GH&#8373;5). When a member pays dues through nascard, a 3% platform fee is deducted from the amount credited to the organization; payment-provider fees may also apply. The member pays the dues amount shown before checkout. Organization dues collection is in pilot testing and is not yet open to the public.</p>

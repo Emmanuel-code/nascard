@@ -48,7 +48,7 @@ interface PlanOption {
 }
 
 // Price table: see ProContext.tsx — Pro is GH₵19/month
-// (annual = GH₵228/year, i.e. GH₵19/month billed yearly).
+// (annual = GH₵190/year, pay 10 months get 12).
 const PRO_PLANS: PlanOption[] = [
   {
     id: 'monthly',
@@ -61,9 +61,9 @@ const PRO_PLANS: PlanOption[] = [
   {
     id: 'annual',
     title: 'Annual Plan',
-    sub: 'GH₵19/month, billed GH₵228 once a year',
+    sub: 'GH₵190 once a year — 2 months free',
     amountGhs: PRO_PRICE_ANNUAL_GHS,
-    priceDisplay: 'GH₵ 228',
+    priceDisplay: 'GH₵ 190',
     period: '/yr',
   },
 ];
@@ -406,7 +406,7 @@ export function ProPaywall({ visible, onClose }: Props) {
           </TouchableOpacity>
 
           <Text style={[styles.legalNote, { color: colors.mutedForeground }]}>
-            GH₵19/month or GH₵228/year, paid via Paystack (Mobile Money & card). Pro runs for the
+            GH₵19/month or GH₵190/year, paid via Paystack (Mobile Money & card). Pro runs for the
             period you pay for and does not renew automatically — renew in the app before it
             expires. Pro is linked to the email above; use the same email to restore.
           </Text>

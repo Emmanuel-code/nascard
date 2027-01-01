@@ -1,7 +1,7 @@
 # nascard audit fixes — 2026-12-13
 
 Containment + P0/P1 code fixes from the 13 Dec deep audit. Price truth (one table):
-Pro GH₵19/mo, GH₵228/yr; org Pro Studio GH₵149/mo, GH₵1,430/yr; org Enterprise
+Pro GH₵19/mo, GH₵190/yr; org Pro Studio GH₵149/mo, GH₵1,430/yr; org Enterprise
 GH₵499/mo, GH₵4,790/yr; Starter free, 25 members. Server catalog is authoritative;
 client amounts are ignored.
 

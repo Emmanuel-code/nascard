@@ -164,8 +164,7 @@ export interface OrgMember {
 
 // ─── Server price catalog (pesewas; 100 pesewas = GH₵1) ──────────────────────
 //
-// Pro: GH₵19/month. Annual is GH₵228/year (= 19 x 12), matching the
-// previously advertised annual total. Monthly grants 30 days, annual 365.
+// Pro: GH₵19/month. Annual is GH₵190/year (= 19 x 10, 2 months free). Monthly grants 30 days, annual 365.
 //
 // Org tiers keep the values the server already charged before this fix:
 //   pro:        GH₵149/month, GH₵1,430/year
@@ -174,7 +173,7 @@ export interface OrgMember {
 // for what is charged, and copy must be aligned to it — not vice versa.)
 const PRO_PRICE_PESEWAS = {
   monthly: 1_900,
-  annual: 22_800,
+  annual: 19_000,
 } as const;
 
 const ORG_PRICE_PESEWAS = {
@@ -2866,7 +2865,7 @@ router.post("/paystack/pro-checkout", checkoutRateLimit, async (req: Request, re
         ? "annual"
         : requestedCycle === "monthly"
           ? "monthly"
-          : Number.isFinite(amountHint) && amountHint >= 200
+          : Number.isFinite(amountHint) && amountHint >= 100
             ? "annual"
             : "monthly";
     const amountPesewas = PRO_PRICE_PESEWAS[billingCycle];
