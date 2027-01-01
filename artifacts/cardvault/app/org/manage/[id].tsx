@@ -521,7 +521,7 @@ export default function OrgManagerDashboardScreen() {
       const pin =
         (baseOrg as any)?.managerPin ||
         managedOrgs.find((o) => o.id === id)?.managerPin;
-      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app').replace(/\/+$/, '');
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 60000);
       try {
@@ -854,7 +854,7 @@ export default function OrgManagerDashboardScreen() {
 
     setIsSubmittingPayout(true);
     try {
-      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app').replace(/\/+$/, '');
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 60000);
       let resp: Response;
@@ -944,7 +944,7 @@ export default function OrgManagerDashboardScreen() {
     body: Record<string, unknown>,
     headers: Record<string, string> = {},
   ): Promise<any> => {
-    const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+    const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app').replace(/\/+$/, '');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60000);
     try {
@@ -1190,7 +1190,7 @@ export default function OrgManagerDashboardScreen() {
         ? (upgradeBillingCycle === 'monthly' ? 149 : 1430)
         : (upgradeBillingCycle === 'monthly' ? 499 : 4790);
 
-      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.onrender.com').replace(/\/+$/, '');
+      const apiBase = (process.env.EXPO_PUBLIC_DOMAIN || 'https://nascard-api.vercel.app').replace(/\/+$/, '');
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 60000);
       let data: any = null;

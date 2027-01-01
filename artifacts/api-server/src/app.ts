@@ -58,7 +58,7 @@ app.use(
 const defaultAllowedOrigins = [
   "https://nascard.site",
   "https://www.nascard.site",
-  "https://nascard-api.onrender.com",
+  "https://nascard-api.vercel.app",
 ];
 const envAllowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || "")
   .split(",")
@@ -276,16 +276,22 @@ app.get("/terms-of-service", (_req, res) => {
   <h2>2. Organization Passes</h2>
   <p>Digital passes issued by organizations (gyms, schools, clubs) can be verified with the QR code on the pass. Passes may be revoked or expire, and verification will reflect that status.</p>
 
-  <h2>3. Pro Subscription &amp; Payments</h2>
-  <p>Pro membership is billed via Paystack at GH&#8373;19 per month, or GH&#8373;228 per year for the annual plan. A monthly plan lasts 30 days and an annual plan lasts 365 days from activation. You may cancel at any time; cancellation takes effect at the end of your current billing period.</p>
+  <h2>3. Pro Membership &amp; Payments</h2>
+  <p>Pro membership is a one-time Paystack payment of GH&#8373;19 for 30 days, or GH&#8373;228 for 365 days, from activation. Pro does <strong>not</strong> auto-renew and no further charge is made when it expires; you may buy again if you wish. There is nothing to cancel.</p>
 
-  <h2>4. Intellectual Property</h2>
+  <h2>4. Organization Dues &amp; Platform Fee</h2>
+  <p>Organizations may set member dues (free, or at least GH&#8373;5). When a member pays dues through nascard, a 3% platform fee is deducted from the amount credited to the organization; payment-provider fees may also apply. The member pays the dues amount shown before checkout. Organization dues collection is in pilot testing and is not yet open to the public.</p>
+
+  <h2>5. Refunds</h2>
+  <p>If a payment was taken in error, duplicated, or the paid membership/pass was not activated, contact us within 14 days at septnova.contact@gmail.com with the payment reference and we will refund to the original payment method where the payment provider allows. Refunding a Pro payment ends Pro access; refunding dues may end the related pass. Dues for a membership period already used are refunded only where the organization agrees or the payment was taken in error.</p>
+
+  <h2>6. Intellectual Property</h2>
   <p>The nascard app, its branding, and underlying technology are owned by Septnova. You are granted a limited, non-transferable licence to use the app on your devices.</p>
 
-  <h2>5. Disclaimer of Warranties</h2>
+  <h2>7. Disclaimer of Warranties</h2>
   <p>nascard is provided "as is" without warranties of any kind. Septnova shall not be liable for data loss resulting from device failure or user error. Keep your own backup of important documents.</p>
 
-  <h2>6. Contact</h2>
+  <h2>8. Contact</h2>
   <p>Questions? Email <a href="mailto:septnova.contact@gmail.com" style="color:#58A6FF">septnova.contact@gmail.com</a></p>
 
   <footer>&copy; ${new Date().getFullYear()} Septnova. All rights reserved.</footer>

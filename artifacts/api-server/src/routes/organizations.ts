@@ -808,7 +808,17 @@ function issueCard(org: Organization, member: OrgMember) {
 // ─── Paystack client ──────────────────────────────────────────────────────────
 
 function paystackConfigured(): boolean {
-  return Boolean((process.env["PAYSTACK_SECRET_KEY"] || "").trim());
+  const key = (process.env["PAYSTACK_SECRET_KEY"] || "").trim();
+  if (!key) return false;
+  // Mode guard: a live key must never silently turn on real money.
+  // Live requires explicit ALLOW_LIVE_PAYMENTS=true AND PAYMENTS_MODE=live.
+  if (key.startsWith("sk_live_")) {
+    return process.env["ALLOW_LIVE_PAYMENTS"] === "true" && process.env["PAYMENTS_MODE"] === "live";
+  }
+  if (key.startsWith("sk_test_")) {
+    return process.env["PAYMENTS_MODE"] !== "live";
+  }
+  return false;
 }
 
 /**
@@ -862,7 +872,7 @@ function apiBaseUrl(): string {
   const configured = (process.env.API_BASE_URL || process.env.EXPO_PUBLIC_DOMAIN || "").trim();
   if (configured.startsWith("https://")) return configured.replace(/\/$/, "");
   if (configured && !configured.includes("://")) return `https://${configured.replace(/\/$/, "")}`;
-  return "https://nascard-api.onrender.com";
+  return "https://nascard-api.vercel.app";
 }
 
 interface PaystackTx {
@@ -2580,10 +2590,11 @@ router.post("/organizations", createOrgRateLimit, async (req: Request, res: Resp
     if (
       !Number.isFinite(membershipFeeRaw) ||
       membershipFeeRaw < 0 ||
+      (membershipFeeRaw > 0 && membershipFeeRaw < 5) ||
       membershipFeeRaw > 100_000 ||
       (membershipFeeRaw > 0 && !isPositiveIntPesewas(pesewasFromGhs(membershipFeeRaw)))
     ) {
-      res.status(400).json({ error: "Membership fee must be a valid amount in GHS." });
+      res.status(400).json({ error: "Membership fee must be free (0) or at least GH\u20b55." });
       return;
     }
     const membershipFee = Math.round(membershipFeeRaw * 100) / 100;
@@ -3531,7 +3542,7 @@ router.post(
 // ─── Paystack webhook (required HMAC signature over the raw body) ─────────────
 router.post("/paystack/webhook", async (req: Request, res: Response) => {
   const secretKey = (process.env["PAYSTACK_SECRET_KEY"] || "").trim();
-  if (!secretKey) {
+  if (!secretKey || !paystackConfigured()) {
     res.status(503).send("Webhook not configured");
     return;
   }
@@ -5539,7 +5550,7 @@ router.patch("/organizations/:id/settings", managerRateLimit, requireManagerPin,
   if (body["location"] !== undefined) update["location"] = cappedString(body["location"], 200);
   if (body["membershipFee"] !== undefined) {
     const fee = Number(body["membershipFee"]);
-    if (!Number.isFinite(fee) || fee < 0 || fee > 100000) { res.status(400).json({ error: "Invalid membership fee." }); return; }
+    if (!Number.isFinite(fee) || fee < 0 || (fee > 0 && fee < 5) || fee > 100000) { res.status(400).json({ error: "Membership fee must be free (0) or at least GH\u20b55." }); return; }
     update["membership_fee"] = Math.round(fee * 100) / 100;
     const iv = cappedString(body["membershipFeeInterval"], 20);
     update["membership_fee_interval"] = fee === 0 ? "free" : ["one_time","monthly","yearly"].includes(iv) ? iv : org.membershipFeeInterval === "free" ? "one_time" : org.membershipFeeInterval;

@@ -662,7 +662,7 @@ export default function ProfileScreen() {
     style={[styles.row, { backgroundColor: colors.card, borderColor: colors.border }]}
     accessibilityLabel="Open privacy policy"
     accessibilityRole="link"
-    onPress={() => Linking.openURL('https://nascard-api.vercel.app/privacy-policy')}
+    onPress={() => Linking.openURL('https://nascard.site/#privacy-nascard')}
     activeOpacity={0.7}
   >
     <Ionicons name="shield-checkmark-outline" size={20} color={colors.mutedForeground} />
